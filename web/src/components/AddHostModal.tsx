@@ -13,6 +13,7 @@ export const DEFAULT_PORTS: Record<string, number> = {
   pbs: 8007,
   homeassistant: 8123,
   ipmi: 443,
+  ubiquiti: 443,
   generic: 80,
 }
 
@@ -24,6 +25,7 @@ const KIND_HINT: Record<string, string> = {
   pbs: "Proxmox Backup Server : jeton d'API « user@pbs!id:secret » avec lecture sur les datastores.",
   homeassistant: "Jeton d'accès longue durée, créé depuis ton profil Home Assistant.",
   ipmi: 'Contrôleur hors-bande (BMC). Utilise plutôt la page Hors-bande pour le configurer.',
+  ubiquiti: "Clé d'API UniFi OS (rôle Read-only ou Admin), créée dans Paramètres → Contrôle d'accès.",
   generic: 'Surveillance de la disponibilité d’un port TCP uniquement.',
 }
 
@@ -110,6 +112,7 @@ export function AddHostModal({
     if (form.kind === 'pbs') return ['api_token', 'token'].includes(cred.kind)
     if (form.kind === 'homeassistant') return cred.kind === 'token'
     if (form.kind === 'proxmox') return ['api_token', 'token', 'ssh_password'].includes(cred.kind)
+    if (form.kind === 'ubiquiti') return cred.kind === 'unifi'
     return true
   })
 
@@ -146,6 +149,7 @@ export function AddHostModal({
               <option value="docker">Hôte Docker</option>
               <option value="pbs">Proxmox Backup Server</option>
               <option value="homeassistant">Home Assistant</option>
+              <option value="ubiquiti">Ubiquiti UniFi</option>
               <option value="generic">Générique (port TCP)</option>
             </select>
           </div>

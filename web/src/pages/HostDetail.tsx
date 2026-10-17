@@ -17,11 +17,12 @@ import {
   Square,
   TerminalSquare,
   Thermometer,
+  Trash2,
   Wifi,
   Zap,
 } from 'lucide-react'
 import { useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Chart, LiveChart, PALETTE } from '@/components/Chart'
 import { Page, SectionTitle } from '@/components/PageHeader'
 import {
@@ -37,7 +38,8 @@ import {
   useConfirm,
   useToast,
 } from '@/components/ui'
-import { get, post } from '@/lib/api'
+import { UpsPanel } from './UPS'
+import { del, get, post } from '@/lib/api'
 import { KIND_LABEL, ago, bitrate, bytes, duration, num, percent, severity } from '@/lib/format'
 import { useLive } from '@/lib/live'
 
@@ -192,8 +194,17 @@ function HostActions({ host }: { host: any }) {
   const confirm = useConfirm()
   const toast = useToast()
   const queryClient = useQueryClient()
-  const [running, setRunning] = useState<string | null>(null)
+  const [localRunning, setLocalRunning] = useState<string | null>(null)
   const [upgradeLog, setUpgradeLog] = useState<string | null>(null)
+
+  const { data: runningActions } = useQuery({
+    queryKey: ['host-actions', host.id],
+    queryFn: () => get(`/hosts/${host.id}/actions?status=running`),
+    refetchInterval: 3000,
+  })
+
+  const apiRunning = runningActions && runningActions.length > 0 ? runningActions[0].action : null
+  const running = localRunning ?? apiRunning
 
   // Un BMC n'héberge rien : ni shell, ni paquets. Un NAS et un hyperviseur se
   // mettent à jour depuis leur propre interface, pas par apt.
@@ -203,17 +214,18 @@ function HostActions({ host }: { host: any }) {
   const updates = host.meta?.updates ?? 0
 
   const run = async (key: string, fn: () => Promise<any>, successMessage: string) => {
-    setRunning(key)
+    setLocalRunning(key)
     try {
       const result = await fn()
       toast(successMessage, 'ok')
       queryClient.invalidateQueries({ queryKey: ['host', host.id] })
       queryClient.invalidateQueries({ queryKey: ['overview'] })
+      queryClient.invalidateQueries({ queryKey: ['host-actions', host.id] })
       return result
     } catch (exc: any) {
       toast(exc.message ?? 'Action échouée', 'danger')
     } finally {
-      setRunning(null)
+      setLocalRunning(null)
     }
   }
 
@@ -262,6 +274,37 @@ function HostActions({ host }: { host: any }) {
     run(action, () => post(`/hosts/${host.id}/power/${action}`), action === 'reboot' ? 'Redémarrage demandé' : 'Extinction demandée')
   }
 
+  const navigate = useNavigate()
+  const isRunning = (action: string) => running?.includes(action) ?? false
+
+  const deleteHost = async () => {
+    const ok = await confirm({
+      title: 'Supprimer cet hôte ?',
+      message: (
+        <>
+          <b className="text-mist-100">{host.name}</b> sera définitivement retiré de l'inventaire.
+          <br />
+          Toutes les métriques, alertes et journaux associés seront perdus.
+        </>
+      ),
+      confirmLabel: 'Supprimer',
+      danger: true,
+    })
+    if (!ok) return
+    setLocalRunning('delete')
+    try {
+      await del(`/hosts/${host.id}`)
+      toast('Hôte supprimé', 'ok')
+      queryClient.invalidateQueries({ queryKey: ['overview'] })
+      queryClient.invalidateQueries({ queryKey: ['hosts'] })
+      navigate('/hosts')
+    } catch (exc: any) {
+      toast(exc.message ?? 'Échec de la suppression', 'danger')
+    } finally {
+      setLocalRunning(null)
+    }
+  }
+
   return (
     <>
       <div className="flex items-center gap-2 flex-wrap">
@@ -271,24 +314,30 @@ function HostActions({ host }: { host: any }) {
             Terminal
           </Link>
         )}
-        <button className="btn-ghost" onClick={() => run('test', () => post(`/hosts/${host.id}/test`), 'Connexion vérifiée')}>
+        <button className="btn-ghost" onClick={() => run('test', () => post(`/hosts/${host.id}/test`), 'Connexion vérifiée')} disabled={!!running}>
           {running === 'test' ? <Spinner size={14} /> : <Wifi size={15} />}
           Tester
         </button>
         {canUpgrade && (
-          <button className={updates > 0 ? 'btn-primary' : 'btn-ghost'} onClick={upgrade} disabled={running === 'upgrade'}>
+          <button className={updates > 0 ? 'btn-primary' : 'btn-ghost'} onClick={upgrade} disabled={!!running}>
             {running === 'upgrade' ? <Spinner size={14} /> : <Download size={15} />}
             Mettre à jour
             {updates > 0 && <span className="ml-0.5 opacity-80">({updates})</span>}
           </button>
         )}
-        <button className="btn-ghost" onClick={() => power('reboot')} disabled={running === 'reboot'}>
-          {running === 'reboot' ? <Spinner size={14} /> : <RotateCcw size={15} />}
+        <button className="btn-ghost" onClick={() => power('reboot')} disabled={isRunning('reboot')}>
+          {isRunning('reboot') ? <Spinner size={14} /> : <RotateCcw size={15} />}
           {isBmc ? 'Reset matériel' : 'Redémarrer'}
         </button>
-        <button className="btn-danger" onClick={() => power('shutdown')} disabled={running === 'shutdown'}>
+        <button className="btn-danger" onClick={() => power('shutdown')} disabled={isRunning('shutdown')}>
+          {isRunning('shutdown') && <Spinner size={14} className="mr-1" />}
           <Power size={15} />
           Éteindre
+        </button>
+        <div className="w-px h-6 bg-ink-700 mx-1" />
+        <button className="btn-danger" onClick={deleteHost} disabled={!!running}>
+          {running === 'delete' ? <Spinner size={14} /> : <Trash2 size={15} />}
+          Supprimer
         </button>
       </div>
 
@@ -695,6 +744,8 @@ function LiveTab({ hostId, sample, kind, gpus }: { hostId: number; sample: any; 
       )}
 
       {kind === 'synology' && <SynologyStorage sample={sample} />}
+
+      {kind === 'ups' && <UpsPanel hostId={hostId} sample={sample} />}
     </div>
   )
 }

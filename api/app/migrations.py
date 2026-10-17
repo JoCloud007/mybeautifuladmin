@@ -260,6 +260,143 @@ STATEMENTS: list[str] = [
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
+    # Le upsert du layout (ON CONFLICT (name)) exige une contrainte unique ;
+    # les installations antérieures n'avaient que la table nue.
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_dashboards_name ON dashboards (name)",
+
+    # ------------------------------------------------------- prompt agent
+    """
+    CREATE TABLE IF NOT EXISTS prompt_sessions (
+        id          SERIAL PRIMARY KEY,
+        title       TEXT NOT NULL DEFAULT 'Nouvelle conversation',
+        endpoint_id INTEGER NOT NULL REFERENCES ai_endpoints(id) ON DELETE CASCADE,
+        model       TEXT NOT NULL,
+        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS prompt_messages (
+        id           SERIAL PRIMARY KEY,
+        session_id   INTEGER NOT NULL REFERENCES prompt_sessions(id) ON DELETE CASCADE,
+        role         TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
+        content      TEXT NOT NULL,
+        tool_calls   JSONB,
+        tool_results JSONB,
+        stats        JSONB,
+        created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_prompt_messages_session ON prompt_messages (session_id, created_at)",
+
+    # ------------------------------------------------------- MCP policies
+    """
+    CREATE TABLE IF NOT EXISTS mcp_policies (
+        id          SERIAL PRIMARY KEY,
+        name        VARCHAR(120) NOT NULL UNIQUE,
+        description TEXT,
+        read_only   BOOLEAN NOT NULL DEFAULT FALSE,
+        restrictions JSONB NOT NULL DEFAULT '{}'::jsonb,
+        enabled     BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
+    """
+    INSERT INTO mcp_policies (name, description, read_only, restrictions, enabled)
+    VALUES ('default', 'Politique par défaut — accès complet', FALSE, '{}'::jsonb, TRUE)
+    ON CONFLICT (name) DO NOTHING
+    """,
+
+    # ------------------------------------------------------- MCP server config
+    """
+    CREATE TABLE IF NOT EXISTS mcp_server_config (
+        id          SERIAL PRIMARY KEY,
+        port        INTEGER NOT NULL DEFAULT 3000,
+        transport   TEXT NOT NULL DEFAULT 'stdio',
+        host        TEXT NOT NULL DEFAULT '0.0.0.0',
+        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
+    """
+    INSERT INTO mcp_server_config (port, transport, host)
+    VALUES (3000, 'stdio', '0.0.0.0')
+    ON CONFLICT DO NOTHING
+    """,
+
+    # --------------------------------------------------------------- santé
+    # Constats du moteur d'analyse santé (journal, montages, process,
+    # sauvegardes). Hypertable : l'historique se lit sur des mois, la
+    # rétention 180 jours fait le ménage. Pas de contrainte d'unicité
+    # (host_id, signature) : la déduplication est applicative, dans une
+    # fenêtre de 24 h (api/app/health.py).
+    """
+    CREATE TABLE IF NOT EXISTS health_findings (
+        id              SERIAL,
+        time            TIMESTAMPTZ NOT NULL DEFAULT now(),
+        host_id         INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+        family          TEXT NOT NULL,             -- log | mount | process | backup
+        signature       TEXT NOT NULL,             -- identifiant stable et normalisé
+        severity        TEXT NOT NULL,             -- critical | warning | info
+        title           TEXT NOT NULL,
+        detail          TEXT,
+        source_ref      TEXT,                      -- journal:ts, pid, mountstat, source…
+        count           INTEGER NOT NULL DEFAULT 1,
+        first_seen      TIMESTAMPTZ NOT NULL DEFAULT now(),
+        last_seen       TIMESTAMPTZ NOT NULL DEFAULT now(),
+        resolved_at     TIMESTAMPTZ,
+        acknowledged_at TIMESTAMPTZ,
+        PRIMARY KEY (id, time)
+    )
+    """,
+    "SELECT create_hypertable('health_findings', 'time', if_not_exists => TRUE, "
+    "chunk_time_interval => INTERVAL '7 days')",
+    "CREATE INDEX IF NOT EXISTS idx_health_findings_host_sig "
+    "ON health_findings (host_id, signature, last_seen DESC)",
+    # Six mois : un constat qui n'a pas reparlé depuis autant n'a plus de
+    # valeur opérationnelle, et les résolutions anciennes ont peu d'usage.
+    "SELECT add_retention_policy('health_findings', INTERVAL '180 days', "
+    "if_not_exists => TRUE)",
+
+    # ---------------------------------------------------------- checks
+    # Supervision type Nagios : des checks unitaires (intégrés ou commandes
+    # SSH personnalisées), exécutés à leur fréquence propre, dont chaque
+    # exécution produit un état OK/WARNING/CRITICAL/UNKNOWN.
+    """
+    CREATE TABLE IF NOT EXISTS checks (
+        id           SERIAL PRIMARY KEY,
+        name         TEXT NOT NULL,
+        family       TEXT NOT NULL DEFAULT 'custom',  -- mount | process | backup | log | service | disk | network | material | ups | custom
+        kind         TEXT NOT NULL DEFAULT 'custom',  -- builtin | custom
+        builtin_key  TEXT UNIQUE,                     -- clé stable des checks intégrés
+        command      TEXT,                            -- commande SSH (custom) ; builtin : params JSON
+        host_mode    TEXT NOT NULL DEFAULT 'all',     -- all | hosts
+        host_ids     INTEGER[] NOT NULL DEFAULT '{}',
+        interval_s   INTEGER NOT NULL DEFAULT 60,
+        timeout_s    INTEGER NOT NULL DEFAULT 10,
+        warn_pattern TEXT,                            -- regex sur la sortie → WARNING
+        crit_pattern TEXT,                            -- regex sur la sortie → CRITICAL
+        notify       BOOLEAN NOT NULL DEFAULT true,
+        enabled      BOOLEAN NOT NULL DEFAULT true,
+        created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS check_results (
+        time        TIMESTAMPTZ NOT NULL,
+        check_id    INTEGER NOT NULL REFERENCES checks(id) ON DELETE CASCADE,
+        result_key  TEXT NOT NULL,                   -- 'host-<id>' ou 'all'
+        host_id     INTEGER,                         -- renseigné quand result_key = 'host-<id>'
+        state       TEXT NOT NULL,                   -- ok | warning | critical | unknown
+        output      TEXT,
+        duration_ms DOUBLE PRECISION,
+        PRIMARY KEY (time, check_id, result_key)
+    )
+    """,
+    "SELECT create_hypertable('check_results', 'time', if_not_exists => TRUE, "
+    "chunk_time_interval => INTERVAL '1 day')",
+    "CREATE INDEX IF NOT EXISTS idx_check_results ON check_results (check_id, time DESC)",
+    "SELECT add_retention_policy('check_results', INTERVAL '90 days', if_not_exists => TRUE)",
 ]
 
 

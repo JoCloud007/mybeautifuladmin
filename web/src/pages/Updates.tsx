@@ -20,6 +20,7 @@ import { Page, PageHeader, SectionTitle } from '@/components/PageHeader'
 import {
   Badge,
   Empty,
+  Modal,
   Spinner,
   StatTile,
   StatusDot,
@@ -42,6 +43,7 @@ export function UpdatesPage() {
   const [pickedHosts, setPickedHosts] = useState<number[]>([])
   const [pickedStacks, setPickedStacks] = useState<string[]>([])
   const [busy, setBusy] = useState<string | null>(null)
+  const [detailId, setDetailId] = useState<number | null>(null)
   const queryClient = useQueryClient()
   const confirm = useConfirm()
   const toast = useToast()
@@ -82,12 +84,12 @@ export function UpdatesPage() {
     .filter(keep)
     .sort(
       (a, b) =>
-        b.security_updates - a.security_updates ||
-        b.updates - a.updates ||
+        (b.security_updates ?? 0) - (a.security_updates ?? 0) ||
+        (b.updates ?? 0) - (a.updates ?? 0) ||
         Number(b.reboot_required) - Number(a.reboot_required) ||
         a.name.localeCompare(b.name),
     )
-  const visibleStacks = stacks.filter(keep).sort((a, b) => b.floating - a.floating || a.project.localeCompare(b.project))
+  const visibleStacks = stacks.filter(keep).sort((a, b) => (b.floating ?? 0) - (a.floating ?? 0) || a.project.localeCompare(b.project))
   const visibleNas = synology.filter(keep)
 
   const refresh = () => {
@@ -321,7 +323,11 @@ export function UpdatesPage() {
 
       {!isLoading && family === 'synology' && <SynologyPanel nas={visibleNas} onDone={refresh} />}
 
-      <ActivityPanel entries={activity?.entries ?? []} />
+      <ActivityPanel entries={activity?.entries ?? []} onSelect={(id) => setDetailId(id)} />
+      <ActionDetailModal
+        entry={activity?.entries?.find((e: any) => e.id === detailId) ?? null}
+        onClose={() => setDetailId(null)}
+      />
     </Page>
   )
 }
@@ -787,7 +793,7 @@ const ACTION_LABEL: Record<string, string> = {
   'docker pull': 'Récupération d’image',
 }
 
-function ActivityPanel({ entries }: { entries: any[] }) {
+function ActivityPanel({ entries, onSelect }: { entries: any[]; onSelect?: (id: number) => void }) {
   if (entries.length === 0) return null
   return (
     <div className="panel p-4 mt-4">
@@ -796,7 +802,11 @@ function ActivityPanel({ entries }: { entries: any[] }) {
       </SectionTitle>
       <div className="space-y-0.5 max-h-72 overflow-y-auto">
         {entries.map((entry) => (
-          <div key={entry.id} className="flex items-center gap-2.5 py-1.5 border-b border-ink-800/60 last:border-0">
+          <div
+            key={entry.id}
+            className="flex items-center gap-2.5 py-1.5 border-b border-ink-800/60 last:border-0 cursor-pointer hover:bg-ink-800/40 rounded px-1 -mx-1 transition-colors"
+            onClick={() => onSelect?.(entry.id)}
+          >
             {entry.status === 'running' ? (
               <Spinner size={12} />
             ) : (
@@ -817,5 +827,41 @@ function ActivityPanel({ entries }: { entries: any[] }) {
         ))}
       </div>
     </div>
+  )
+}
+
+function ActionDetailModal({ entry, onClose }: { entry: any | null; onClose: () => void }) {
+  if (!entry) return null
+  const title = `${ACTION_LABEL[entry.action] ?? entry.action}${entry.host_name ? ` · ${entry.host_name}` : ''}`
+  return (
+    <Modal open={!!entry} onClose={onClose} title={title} width="max-w-2xl">
+      <div className="space-y-3">
+        <div className="flex items-center gap-3">
+          <Badge tone={entry.status === 'success' ? 'ok' : entry.status === 'running' ? 'info' : 'danger'}>
+            {entry.status}
+          </Badge>
+          {entry.username && <span className="text-xs text-ink-500">par {entry.username}</span>}
+        </div>
+        <div className="text-xs text-ink-500 space-y-0.5">
+          <p>Début : {new Date(entry.started_at).toLocaleString('fr-FR')}</p>
+          {entry.ended_at && <p>Fin : {new Date(entry.ended_at).toLocaleString('fr-FR')}</p>}
+        </div>
+        {entry.target && (
+          <p className="text-xs text-ink-500">Cible : <span className="text-mist-200">{entry.target}</span></p>
+        )}
+        <div className="mt-2">
+          <h4 className="text-xs font-medium text-ink-400 mb-1.5">Sortie</h4>
+          {entry.output ? (
+            <pre className="bg-ink-950 border border-ink-800 rounded-lg p-3 text-[12px] font-mono text-mist-300 whitespace-pre-wrap break-words max-h-96 overflow-y-auto">
+              {entry.output}
+            </pre>
+          ) : entry.status === 'running' ? (
+            <p className="text-xs text-ink-500 italic">En cours d'exécution…</p>
+          ) : (
+            <p className="text-xs text-ink-500 italic">Aucune sortie</p>
+          )}
+        </div>
+      </div>
+    </Modal>
   )
 }

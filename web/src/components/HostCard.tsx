@@ -1,8 +1,10 @@
+import { useQuery } from '@tanstack/react-query'
 import clsx from 'clsx'
 import { ArrowDown, ArrowUp, Boxes, Cpu, HardDrive, MemoryStick, Thermometer, Zap } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { Sparkline } from './Chart'
 import { Badge, Bar, StatusDot, TagList } from './ui'
+import { get } from '@/lib/api'
 import { KIND_LABEL, bitrate, duration, num, percent, severity } from '@/lib/format'
 import { useLive } from '@/lib/live'
 
@@ -36,6 +38,21 @@ export function HostCard({ host }: { host: any }) {
   // dire, c'est si le serveur est sous tension et si le matériel va bien.
   const bmc = host.kind === 'ipmi' ? (live.bmc ?? {}) : null
 
+  // Score santé 0–100 (moteur d'analyse api/app/health.py, métrique health.score
+  // persistée par le poller) : priorité au sample live du flux temps réel, sinon
+  // la dernière note connue de /monitoring/health (hosts.meta.health). La clé
+  // react-query est partagée avec le Dashboard : un seul appel réseau.
+  const { data: healthOverview } = useQuery({
+    queryKey: ['health-overview'],
+    queryFn: () => get('/monitoring/health'),
+    refetchInterval: 30_000,
+    staleTime: 20_000,
+  })
+  const liveScore = typeof live['health.score'] === 'number' ? (live['health.score'] as number) : null
+  const apiEntry = (healthOverview?.hosts ?? []).find((h: any) => h.host_id === host.id)
+  const apiScore = typeof apiEntry?.score === 'number' ? (apiEntry.score as number) : null
+  const healthScore = liveScore ?? apiScore
+
   return (
     <Link
       to={`/hosts/${host.id}`}
@@ -52,6 +69,11 @@ export function HostCard({ host }: { host: any }) {
           </div>
           <div className="text-[11px] text-ink-500 truncate font-mono">{host.address}</div>
         </div>
+        {healthScore !== null && (
+          <span className="shrink-0" title={`Score santé : ${num(healthScore, 0)}/100`}>
+            <Badge tone={scoreSeverity(healthScore).tone}>{num(healthScore, 0)}</Badge>
+          </span>
+        )}
         <Badge tone={KIND_TONE[host.kind] ?? 'neutral'}>{KIND_LABEL[host.kind] ?? host.kind}</Badge>
       </div>
 
@@ -181,6 +203,13 @@ function Metric({
       <Bar value={level} height={4} />
     </div>
   )
+}
+
+/** Score santé 0–100 (100 = sain) : palette severity() inversée
+ * (avertissement ≤ 80, critique ≤ 50 — mêmes seuils que la page Monitoring). */
+function scoreSeverity(score: number) {
+  const n = Math.max(0, Math.min(100, score))
+  return severity(100 - n, 20, 50)
 }
 
 export function HostCardSkeleton() {

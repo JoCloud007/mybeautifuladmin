@@ -1,0 +1,19 @@
+#!/bin/sh
+# Lance la stack myBeautifulAdmin avec les secrets résolus par 1Password.
+# Usage : bin/up [arguments docker compose…]
+#   bin/up up -d        → démarre la stack
+#   bin/up logs -f api  → logs
+#
+# Authentification : Service Account 1Password (aucun prompt).
+# Le token est lu dans ~/.config/mybeautifuladmin/op_service_account_token
+# (jamais dans le repo). Repli : biometrie si le fichier est absent.
+set -e
+export PATH="/opt/homebrew/bin:$PATH"
+TOKEN_FILE="$HOME/.config/mybeautifuladmin/op_service_account_token"
+if [ -r "$TOKEN_FILE" ] && [ -s "$TOKEN_FILE" ]; then
+  export OP_SERVICE_ACCOUNT_TOKEN=$(cat "$TOKEN_FILE")
+else
+  export OP_BIOMETRIC_UNLOCK_ENABLED=true
+fi
+cd "$(dirname "$0")/.."
+exec op run --env-file="$(pwd)/.env" -- docker compose --env-file "$(pwd)/.env" "$@"

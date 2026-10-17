@@ -30,6 +30,7 @@ TRIGGERS: dict[str, str] = {
     "alert_firing": "Alerte déclenchée (seuil dépassé)",
     "service_down": "Service web en panne",
     "security_critical": "Constat de sécurité critique",
+    "health_finding": "Constat de santé (montage, processus, sauvegarde, journal)",
     "backup_risk": "Risque de sauvegarde détecté",
     "cloud_quota": "Seuil de stockage cloud dépassé",
     "action_failed": "Action d'administration en échec",
@@ -45,7 +46,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "username": "",
     "from_addr": "",
     "to_addrs": [],
-    "triggers": ["host_down", "alert_firing", "security_critical", "action_failed"],
+    "triggers": ["host_down", "alert_firing", "security_critical", "health_finding",
+                 "action_failed"],
     # Anti-répétition : un même sujet n'est pas renvoyé avant ce délai.
     "cooldown_minutes": 30,
 }

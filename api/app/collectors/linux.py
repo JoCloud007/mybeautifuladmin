@@ -79,13 +79,14 @@ echo '@@macs'; for i in /sys/class/net/*; do
   [ -r "$i/address" ] && echo "$n $(cat $i/address 2>/dev/null)"
 done 2>/dev/null
 echo '@@updates'; (
+  if command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
   if command -v apt-get >/dev/null 2>&1; then
-    apt-get -s -o Debug::NoLocking=true upgrade 2>/dev/null | grep -c '^Inst '
-    apt-get -s -o Debug::NoLocking=true upgrade 2>/dev/null | grep '^Inst ' | grep -ci security
+    $SUDO apt-get -s -o Debug::NoLocking=true upgrade 2>/dev/null | grep -c '^Inst '
+    $SUDO apt-get -s -o Debug::NoLocking=true upgrade 2>/dev/null | grep '^Inst ' | grep -ci security
   elif command -v dnf >/dev/null 2>&1; then
-    dnf -q check-update 2>/dev/null | grep -c '^[a-zA-Z0-9]'; echo 0
+    $SUDO dnf -q check-update 2>/dev/null | grep -c '^[a-zA-Z0-9]'; echo 0
   elif command -v pacman >/dev/null 2>&1; then
-    pacman -Qu 2>/dev/null | wc -l; echo 0
+    $SUDO pacman -Qu 2>/dev/null | wc -l; echo 0
   else echo 0; echo 0; fi
 ) 2>/dev/null
 echo '@@reboot'; [ -f /var/run/reboot-required ] && echo yes || echo no

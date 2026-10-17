@@ -33,7 +33,6 @@ FINGERPRINTS: dict[int, str] = {
     80: "http",
     8080: "http-alt",
     3000: "http-alt",
-    8443: "https-alt",
     445: "smb",
     548: "afp",
     3306: "mysql",
@@ -42,10 +41,12 @@ FINGERPRINTS: dict[int, str] = {
     1883: "mqtt",
     32400: "plex",
     8123: "homeassistant",
+    8443: "ubiquiti",
+    3493: "ups",
 }
 SCAN_PORTS = list(FINGERPRINTS)
 
-KIND_PRIORITY = ["proxmox", "synology", "ollama", "docker", "linux", "generic"]
+KIND_PRIORITY = ["proxmox", "synology", "ubiquiti", "ollama", "docker", "ups", "linux", "generic"]
 
 
 @dataclass(slots=True)
@@ -121,6 +122,8 @@ async def http_fingerprint(address: str, port: int, secure: bool) -> dict[str, A
                 out["product"] = "synology"
             elif "ollama is running" in body:
                 out["product"] = "ollama"
+            elif "unifi" in body or "unifi" in (out.get("server") or "").lower():
+                out["product"] = "ubiquiti"
     except httpx.HTTPError as exc:
         out["error"] = type(exc).__name__
     return out
@@ -168,6 +171,8 @@ async def scan_host(address: str, ports: list[int], sem: asyncio.Semaphore) -> C
         tasks["dsm"] = http_fingerprint(address, 5000, False)
     if 11434 in open_ports:
         tasks["ollama"] = http_fingerprint(address, 11434, False)
+    if 8443 in open_ports:
+        tasks["ubiquiti"] = http_fingerprint(address, 8443, True)
     if 443 in open_ports:
         tasks["https"] = http_fingerprint(address, 443, True)
     elif 80 in open_ports:
@@ -189,11 +194,17 @@ def _guess(cand: Candidate) -> str:
         return "proxmox"
     if ev.get("dsm", {}).get("product") == "synology" or {5000, 5001} & set(cand.open_ports):
         return "synology"
+    if ev.get("ubiquiti", {}).get("product") == "ubiquiti" or ev.get("https", {}).get("product") == "ubiquiti" or 8443 in cand.open_ports:
+        return "ubiquiti"
     banner = (ev.get("ssh") or "").lower()
     if "synology" in banner:
         return "synology"
     if ev.get("ollama", {}).get("product") == "ollama":
         return "ollama"
+    # Un serveur NUT (upscd) écoute sur 3493 ; souvent hébergé sur une machine
+    # qui ouvre aussi 22 (SSH) : le test passe avant le classement « linux ».
+    if 3493 in cand.open_ports:
+        return "ups"
     if 22 in cand.open_ports:
         return "linux"
     if {2375, 2376} & set(cand.open_ports):

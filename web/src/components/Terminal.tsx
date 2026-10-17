@@ -73,6 +73,7 @@ export function TerminalView({
   container,
   sessionId,
   prefs,
+  active,
   onState,
   onSession,
 }: {
@@ -80,12 +81,14 @@ export function TerminalView({
   container?: string
   sessionId?: string
   prefs: TermPrefs
+  active?: boolean
   onState?: (state: TermState) => void
   onSession?: (id: string, resumed: boolean) => void
 }) {
   const holder = useRef<HTMLDivElement>(null)
   const term = useRef<XTerm | null>(null)
   const socketRef = useRef<WebSocket | null>(null)
+  const fitRef = useRef<FitAddon | null>(null)
   // L'identifiant de rattachement ne vaut qu'à l'ouverture : le mémoriser dans
   // une ref évite que l'identifiant renvoyé par le serveur ne relance l'effet.
   const resumeId = useRef(sessionId)
@@ -117,11 +120,23 @@ export function TerminalView({
     })
     term.current = xterm
     const fit = new FitAddon()
+    fitRef.current = fit
     xterm.loadAddon(fit)
     xterm.loadAddon(new WebLinksAddon())
     xterm.open(holder.current)
 
-    // Le fit doit attendre que le conteneur ait ses dimensions définitives.
+    // Fit synchrone si le conteneur est déjà mesurable ; sinon on retente
+    // dans requestAnimationFrame. Le WebSocket doit être créé APRÈS le fit
+    // pour que cols/rows envoyées au serveur soient correctes.
+    let cols = xterm.cols
+    let rows = xterm.rows
+    try {
+      fit.fit()
+      cols = xterm.cols
+      rows = xterm.rows
+    } catch {
+      /* conteneur pas encore mesurable */
+    }
     requestAnimationFrame(() => {
       try {
         fit.fit()
@@ -136,8 +151,8 @@ export function TerminalView({
         ...(container ? { container } : {}),
         ...(resumeId.current ? { session: resumeId.current } : {}),
         ttl: prefs.ttl,
-        cols: xterm.cols,
-        rows: xterm.rows,
+        cols,
+        rows,
       }),
     )
     socketRef.current = socket
@@ -145,6 +160,9 @@ export function TerminalView({
     socket.onopen = () => {
       onState?.('open')
       xterm.focus()
+      // Renvoyer les dimensions actuelles au cas où elles auraient changé
+      // entre la création du WS et son ouverture (onglet inactif, etc.).
+      socket.send(JSON.stringify({ t: 'r', cols: xterm.cols, rows: xterm.rows }))
     }
 
     socket.onmessage = (event) => {
@@ -189,6 +207,7 @@ export function TerminalView({
       observer.disconnect()
       dataSub.dispose()
       resizeSub.dispose()
+      socket.onclose = null
       socket.close()
       xterm.dispose()
       term.current = null
@@ -203,6 +222,33 @@ export function TerminalView({
       socketRef.current.send(JSON.stringify({ t: 'ttl', value: prefs.ttl }))
     }
   }, [prefs.ttl])
+
+  // Quand l'onglet redevient visible, forcer un refit après que le navigateur
+  // ait recalculé le layout (double rAF pour être sûr), puis renvoyer la
+  // taille au serveur pour que le PTY soit à jour.
+  useEffect(() => {
+    if (!active || !fitRef.current || !term.current) return
+    let raf1 = 0
+    let raf2 = 0
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        try {
+          fitRef.current?.fit()
+          const socket = socketRef.current
+          const t = term.current
+          if (socket?.readyState === WebSocket.OPEN && t) {
+            socket.send(JSON.stringify({ t: 'r', cols: t.cols, rows: t.rows }))
+          }
+        } catch {
+          /* conteneur pas encore mesurable */
+        }
+      })
+    })
+    return () => {
+      cancelAnimationFrame(raf1)
+      cancelAnimationFrame(raf2)
+    }
+  }, [active])
 
   return (
     <div

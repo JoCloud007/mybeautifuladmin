@@ -1,13 +1,13 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
-import { Info, KeyRound, Plus, Send, Trash2, UserCog } from 'lucide-react'
+import { Eye, Info, KeyRound, Plus, Send, Trash2, UserCog } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Page, PageHeader, SectionTitle } from '@/components/PageHeader'
 import { Badge, Empty, Modal, Spinner, Tabs, useConfirm, useToast } from '@/components/ui'
 import { api, del, get, patch, post } from '@/lib/api'
 import { datetime } from '@/lib/format'
 
-type Tab = 'credentials' | 'notifications' | 'account' | 'about'
+type Tab = 'credentials' | 'notifications' | 'display' | 'account' | 'about'
 
 export function SettingsPage() {
   const [tab, setTab] = useState<Tab>('credentials')
@@ -22,6 +22,7 @@ export function SettingsPage() {
           tabs={[
             { id: 'credentials', label: 'Identifiants' },
             { id: 'notifications', label: 'Notifications' },
+            { id: 'display', label: 'Affichage' },
             { id: 'account', label: 'Compte' },
             { id: 'about', label: 'À propos' },
           ]}
@@ -29,6 +30,7 @@ export function SettingsPage() {
       </div>
       {tab === 'credentials' && <CredentialsTab />}
       {tab === 'notifications' && <NotificationsTab />}
+      {tab === 'display' && <DisplayTab />}
       {tab === 'account' && <AccountTab />}
       {tab === 'about' && <AboutTab />}
     </Page>
@@ -164,6 +166,7 @@ const KIND_LABELS: Record<string, string> = {
   token: 'Jeton simple',
   basic: 'HTTP Basic',
   ovh_api: 'API OVHcloud (trois clés)',
+  unifi: 'Jeton UniFi OS',
 }
 
 const KIND_HELP: Record<string, string> = {
@@ -180,10 +183,11 @@ const KIND_HELP: Record<string, string> = {
     "Les trois clés délivrées d'un coup par api.ovh.com/createToken/ : application, secrète et " +
     "consommateur. Demande au minimum GET sur /cloud/* : c'est ce qui ouvre les buckets, " +
     'les ressources et la consommation du projet.',
+  unifi: "Clé d'API UniFi OS créée dans Paramètres → Contrôle d'accès. Rôle Read-only ou Admin.",
 }
 
 /** Types dont le secret se suffit à lui-même. */
-const SECRET_ONLY = new Set(['token'])
+const SECRET_ONLY = new Set(['token', 'unifi'])
 
 function CredentialModal({
   open,
@@ -233,9 +237,24 @@ function CredentialModal({
         ...(form.secret ? { secret: form.secret } : {}),
         ...(form.passphrase ? { passphrase: form.passphrase } : {}),
       }
-      if (editMode) await patch(`/credentials/${credential.id}`, payload)
-      else await post('/credentials', payload)
-      toast(editMode ? 'Identifiants mis à jour' : 'Identifiants enregistrés', 'ok')
+      if (editMode) {
+        await patch(`/credentials/${credential.id}`, payload)
+        toast('Identifiants mis à jour', 'ok')
+      } else {
+        const result = await post('/credentials', payload)
+        if (result.discovered?.adopted) {
+          toast(
+            <>
+              <b>UniFi découvert !</b> Contrôleur <span className="font-mono">{result.discovered.address}:{result.discovered.port}</span> ajouté automatiquement.
+            </>,
+            'ok',
+          )
+        } else if (result.discovered?.found) {
+          toast('Contrôleur UniFi déjà enregistré', 'warn')
+        } else {
+          toast('Identifiants enregistrés', 'ok')
+        }
+      }
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
       onClose()
     } catch (exc: any) {
@@ -347,6 +366,7 @@ function CredentialModal({
           ) : (
             <input
               type="password"
+              autoComplete="off"
               value={form.secret}
               onChange={(e) => setForm({ ...form, secret: e.target.value })}
               placeholder={editMode ? '(inchangé)' : ''}
@@ -609,6 +629,76 @@ function NotificationsTab() {
         </button>
         <button className="btn-primary" onClick={save} disabled={busy !== null}>
           {busy === 'save' ? <Spinner /> : 'Enregistrer'}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+// -------------------------------------------------------------------- affichage
+function DisplayTab() {
+  const [showLocalDocker, setShowLocalDocker] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const queryClient = useQueryClient()
+  const toast = useToast()
+
+  const { data, isLoading } = useQuery({
+    queryKey: ['settings_ui'],
+    queryFn: () => get('/settings/ui'),
+  })
+
+  useEffect(() => {
+    if (data) setShowLocalDocker(data.show_local_docker !== false)
+  }, [data])
+
+  const save = async () => {
+    setBusy(true)
+    try {
+      await api('/settings/ui', { method: 'PUT', json: { show_local_docker: showLocalDocker } })
+      toast('Préférences enregistrées', 'ok')
+      queryClient.invalidateQueries({ queryKey: ['settings_ui'] })
+      // Rafraîchir l'inventaire pour montrer/masquer le Docker local immédiatement
+      queryClient.invalidateQueries({ queryKey: ['inventory'] })
+      queryClient.invalidateQueries({ queryKey: ['hosts'] })
+      queryClient.invalidateQueries({ queryKey: ['overview'] })
+    } catch (exc: any) {
+      toast(exc.message, 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (isLoading) {
+    return (
+      <div className="panel p-10 grid place-items-center">
+        <Spinner size={20} />
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="panel p-4 space-y-4">
+        <SectionTitle>Inventaire</SectionTitle>
+        <label className="flex items-center gap-2.5 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={showLocalDocker}
+            onChange={(e) => setShowLocalDocker(e.target.checked)}
+          />
+          <span className="text-sm text-mist-100 normal-case tracking-normal font-normal">
+            Afficher l'hôte « Docker local »
+          </span>
+        </label>
+        <p className="text-[12px] text-ink-500">
+          Désactiver cette option masque l'hôte Docker local (socket monté) de l'inventaire.
+          La collecte locale reste fonctionnelle si le socket Docker est monté.
+        </p>
+      </div>
+
+      <div className="flex justify-end gap-2">
+        <button className="btn-primary" onClick={save} disabled={busy}>
+          {busy ? <Spinner /> : 'Enregistrer'}
         </button>
       </div>
     </div>

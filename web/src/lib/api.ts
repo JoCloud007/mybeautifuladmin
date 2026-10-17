@@ -70,6 +70,7 @@ export async function api<T = any>(path: string, options: Options = {}): Promise
 
 export const get = <T = any,>(path: string) => api<T>(path)
 export const post = <T = any,>(path: string, json?: unknown) => api<T>(path, { method: 'POST', json })
+export const put = <T = any,>(path: string, json?: unknown) => api<T>(path, { method: 'PUT', json })
 export const patch = <T = any,>(path: string, json?: unknown) => api<T>(path, { method: 'PATCH', json })
 export const del = <T = any,>(path: string) => api<T>(path, { method: 'DELETE' })
 

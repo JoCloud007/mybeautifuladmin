@@ -90,8 +90,10 @@ export function TerminalPage() {
       state: 'connecting' as TermState,
     }))
     if (revived.length) {
-      setSessions(revived)
-      setActive(revived[0].key)
+      setSessions((prev) => {
+        if (!prev.length) setActive(revived[0].key)
+        return prev.length ? prev : revived
+      })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, restored])
@@ -229,6 +231,7 @@ export function TerminalPage() {
               container={session.container}
               sessionId={session.sessionId}
               prefs={prefs}
+              active={active === session.key}
               onState={(state) => setState(session.key, state)}
               onSession={(id, resumed) => setSession(session.key, id, resumed)}
             />

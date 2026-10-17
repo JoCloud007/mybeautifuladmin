@@ -1,6 +1,7 @@
 import clsx from 'clsx'
 import {
   Activity,
+  BatteryCharging,
   Bell,
   Bot,
   Boxes,
@@ -17,6 +18,7 @@ import {
   LayoutDashboard,
   Library,
   LogOut,
+  MessageSquare,
   PackageCheck,
   Radar,
   ScrollText,
@@ -48,15 +50,18 @@ const NAV = [
   { to: '/inventory', label: 'Inventaire', icon: Library },
   { to: '/monitoring', label: 'Monitoring', icon: Gauge },
   { to: '/network', label: 'Réseau', icon: Network },
+  { to: '/ubiquiti', label: 'Ubiquiti', icon: Wifi },
   { to: '/cloud', label: 'Cloud public', icon: Cloud },
   { to: '/containers', label: 'Conteneurs', icon: Boxes },
   { to: '/updates', label: 'Mises à jour', icon: PackageCheck },
   { to: '/services', label: 'Services web', icon: Globe },
   { to: '/ai', label: 'IA & accélérateurs', icon: Sparkles },
+  { to: '/prompt', label: 'Prompt', icon: MessageSquare },
   { to: '/agents', label: 'Agents IA', icon: Bot },
   { to: '/remediation', label: 'Auto-remédiation', icon: Wand2 },
   { to: '/proxmox', label: 'Proxmox', icon: ServerCog },
   { to: '/synology', label: 'Synology', icon: HardDrive },
+  { to: '/ups', label: 'Onduleurs', icon: BatteryCharging },
   { to: '/ipmi', label: 'Hors-bande', icon: CircuitBoard },
   { to: '/home', label: 'Domotique', icon: House },
   { to: '/terminal', label: 'Terminal', icon: TerminalSquare },
@@ -66,6 +71,7 @@ const NAV = [
   { to: '/scheduler', label: 'Planificateur', icon: CalendarClock },
   { to: '/events', label: 'Journal', icon: ScrollText },
   { to: '/settings', label: 'Réglages', icon: Settings },
+  { to: '/settings/mcp', label: 'MCP', icon: Bot },
 ]
 
 export function Layout() {

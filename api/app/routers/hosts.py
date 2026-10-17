@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
 import re
+import socket
 from typing import Any, Literal
+
+log = logging.getLogger("mba.hosts")
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
@@ -18,7 +23,7 @@ from ..ssh import pool
 router = APIRouter(tags=["infra"])
 
 HostKind = Literal["linux", "proxmox", "synology", "docker", "pbs",
-                   "homeassistant", "ipmi", "generic"]
+                   "homeassistant", "ipmi", "generic", "ubiquiti", "ups"]
 RANGES = {"5m": 300, "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d": 2592000}
 METRIC_RE = re.compile(r"^[A-Za-z0-9._/\-]+$")
 
@@ -46,10 +51,10 @@ class HostPatch(BaseModel):
     meta: dict[str, Any] | None = None
 
 
-CredentialKind = Literal["ssh_password", "ssh_key", "api_token", "token", "basic", "ovh_api"]
+CredentialKind = Literal["ssh_password", "ssh_key", "api_token", "token", "basic", "ovh_api", "unifi"]
 
 # Types qui n'ont pas d'utilisateur : le secret se suffit à lui-même.
-SECRET_ONLY = {"token"}
+SECRET_ONLY = {"token", "unifi"}
 
 
 class CredentialIn(BaseModel):
@@ -58,6 +63,7 @@ class CredentialIn(BaseModel):
     username: str | None = None
     secret: str | None = None
     passphrase: str | None = None
+    address: str | None = None  # IP optionnelle pour cibler la découverte UniFi
 
 
 class CredentialPatch(BaseModel):
@@ -88,7 +94,8 @@ class GuestActionIn(BaseModel):
 
 
 DEFAULT_PORTS = {"linux": 22, "proxmox": 8006, "synology": 5001, "docker": 22,
-                 "pbs": 8007, "homeassistant": 8123, "ipmi": 443, "generic": 80}
+                 "pbs": 8007, "homeassistant": 8123, "ipmi": 443, "generic": 80,
+                 "ubiquiti": 443, "ups": 3493}
 
 
 # ----------------------------------------------------------------- overview
@@ -238,6 +245,14 @@ async def test_host(host_id: int, user: dict = Depends(current_user)) -> dict:
             finally:
                 await client.logout()
             return {"ok": True, "detail": f"{info.get('model')} · DSM {info.get('firmware_ver')}"}
+        if host["kind"] == "ubiquiti":
+            from ..collectors.ubiquiti import client_for_host
+            client = await client_for_host(host)
+            try:
+                devices = await client.call("/proxy/network/api/s/default/stat/device")
+            finally:
+                await client.close()
+            return {"ok": True, "detail": f"{len(devices or [])} device(s) UniFi"}
         from ..discovery import probe_port
         ok = await probe_port(host["address"], host.get("port") or 80, timeout=4)
         return {"ok": ok, "detail": "Port ouvert" if ok else "Port fermé"}
@@ -599,6 +614,26 @@ async def exec_command(host_id: int, payload: CommandIn, user: dict = Depends(cu
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
 
 
+@router.get("/hosts/{host_id}/actions")
+async def host_actions(
+    host_id: int,
+    status: str | None = Query(None, description="Filter by status: running | success | failed"),
+    limit: int = Query(50, le=500),
+    user: dict = Depends(current_user),
+) -> list[dict]:
+    await _require_host(host_id)
+    where = "WHERE a.host_id = :h"
+    params: dict = {"h": host_id, "l": limit}
+    if status:
+        where += " AND a.status = :s"
+        params["s"] = status
+    return await fetch_all(
+        f"SELECT a.*, h.name AS host_name FROM action_logs a LEFT JOIN hosts h ON h.id = a.host_id "
+        f"{where} ORDER BY a.started_at DESC LIMIT :l",
+        params,
+    )
+
+
 @router.get("/actions")
 async def action_history(limit: int = Query(50, le=500), user: dict = Depends(current_user)) -> list[dict]:
     return await fetch_all(
@@ -617,6 +652,123 @@ async def list_credentials(user: dict = Depends(current_user)) -> list[dict]:
     )
 
 
+async def _discover_unifi(api_key: str, cred_id: int, preferred_address: str | None = None) -> dict | None:
+    """Découvrir un contrôleur UniFi — essaye d'abord le cloud, puis le local."""
+    from ..collectors.ubiquiti import UbiquitiClient, UbiquitiError
+
+    # Étape 1 : essayer l'API cloud (api.ui.com) — fonctionne depuis n'importe où avec Internet
+    if not preferred_address:
+        client = None
+        try:
+            client = UbiquitiClient(api_key=api_key)
+            snap = await client._resolve_site()
+            await client.close()
+            client = None
+            log.info("mba.ubiquiti.discovery  Cle cloud valide — site: %s", snap)
+            # Le cloud a repondu ! Creer un hote "cloud" sans adresse IP
+            existing = await fetch_one(
+                "SELECT id FROM hosts WHERE kind = 'ubiquiti' AND meta->>'cloud_mode' = 'true'",
+            )
+            if existing:
+                return {"found": True, "address": "cloud", "port": 443, "adopted": False,
+                        "reason": "already_exists"}
+
+            host_id = await execute(
+                """INSERT INTO hosts (name, kind, address, port, credential_id, tags, meta, enabled)
+                   VALUES (:n, 'ubiquiti', :a, :p, :c, :t, CAST(:m AS jsonb), true) RETURNING id""",
+                {"n": "UniFi Cloud", "a": "cloud", "p": 443, "c": cred_id,
+                 "t": ["cloud"], "m": json.dumps({"cloud_mode": True, "auto_discovered": True})},
+            )
+            from ..poller import supervisor, log_event
+            await supervisor.sync()
+            await log_event(host_id, "info", "discovery",
+                            "Controleur UniFi connecte via le cloud (api.ui.com)")
+            return {"found": True, "address": "cloud", "port": 443, "adopted": True, "host_id": host_id}
+        except UbiquitiError as exc:
+            log.info("mba.ubiquiti.discovery  Echec cloud (UbiquitiError): %s", exc)
+            if client:
+                await client.close()
+            # Le cloud a echoue -> on continue avec le scan local
+        except Exception as exc:
+            log.info("mba.ubiquiti.discovery  Echec cloud (Exception): %s: %s", type(exc).__name__, exc)
+            if client:
+                with contextlib.suppress(Exception):
+                    await client.close()
+
+    # Étape 2 : scan local si une adresse est fournie ou si le cloud a échoué
+    from ..discovery import probe_port, http_fingerprint
+    if preferred_address:
+        candidates = [preferred_address]
+    else:
+        # Détecter le sous-réseau local
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect(("1.1.1.1", 80))
+            local = sock.getsockname()[0]
+            sock.close()
+            subnet = ".".join(local.split(".")[:3])
+        except OSError:
+            subnet = "192.168.1"
+        candidates = [f"{subnet}.{i}" for i in range(1, 255)]
+
+    sem = asyncio.Semaphore(50)
+
+    async def check_ports(ip: str) -> tuple[str, int | None]:
+        async with sem:
+            if await probe_port(ip, 8443, timeout=1.0):
+                return ip, 8443
+            if await probe_port(ip, 443, timeout=1.0):
+                fp = await http_fingerprint(ip, 443, True)
+                if fp.get("product") == "ubiquiti":
+                    return ip, 443
+            return ip, None
+
+    port_results = await asyncio.gather(*(check_ports(ip) for ip in candidates))
+    open_controllers = [(ip, port) for ip, port in port_results if port is not None]
+
+    if not open_controllers:
+        return None
+
+    for ip, port in open_controllers:
+        client = None
+        try:
+            client = UbiquitiClient(api_key=api_key, address=ip, port=port)
+            info = await client.call("/proxy/network/api/s/default/stat/health")
+            await client.close()
+            client = None
+            if info is not None:
+                existing = await fetch_one(
+                    "SELECT id FROM hosts WHERE address = :a AND kind = 'ubiquiti'",
+                    {"a": ip},
+                )
+                if existing:
+                    return {"found": True, "address": ip, "port": port, "adopted": False,
+                            "reason": "already_exists"}
+
+                host_id = await execute(
+                    """INSERT INTO hosts (name, kind, address, port, credential_id, tags, meta, enabled)
+                       VALUES (:n, 'ubiquiti', :a, :p, :c, :t, CAST(:m AS jsonb), true) RETURNING id""",
+                    {"n": f"UniFi-{ip}", "a": ip, "p": port, "c": cred_id,
+                     "t": ["auto-discovered"], "m": json.dumps({"auto_discovered": True, "api_tested": True})},
+                )
+                from ..poller import supervisor, log_event
+                await supervisor.sync()
+                await log_event(host_id, "info", "discovery",
+                                f"Contrôleur UniFi découvert et adopté automatiquement ({ip}:{port})")
+                return {"found": True, "address": ip, "port": port, "adopted": True, "host_id": host_id}
+        except UbiquitiError:
+            if client:
+                await client.close()
+            continue
+        except Exception:
+            if client:
+                with contextlib.suppress(Exception):
+                    await client.close()
+            continue
+
+    return None
+
+
 @router.post("/credentials", status_code=status.HTTP_201_CREATED)
 async def create_credential(payload: CredentialIn, user: dict = Depends(current_user)) -> dict:
     from ..vault import encrypt
@@ -625,17 +777,38 @@ async def create_credential(payload: CredentialIn, user: dict = Depends(current_
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Le secret est obligatoire")
     username = None if payload.kind in SECRET_ONLY else payload.username
 
-    existing = await fetch_one("SELECT id FROM credentials WHERE name = :n", {"n": payload.name})
-    if existing:
+    # Si un identifiant du même nom existe déjà et a le même kind, on met à jour la clé
+    # et on relance la découverte plutôt que de bloquer — l'utilisateur corrige juste sa config.
+    existing = await fetch_one("SELECT id, kind FROM credentials WHERE name = :n", {"n": payload.name})
+    if existing and existing["kind"] != payload.kind:
         raise HTTPException(status.HTTP_409_CONFLICT,
-                            f"Un identifiant nommé « {payload.name} » existe déjà")
-    cred_id = await execute(
-        """INSERT INTO credentials (name, kind, username, secret_enc, passphrase_enc)
-           VALUES (:name, :kind, :username, :secret, :pass) RETURNING id""",
-        {"name": payload.name, "kind": payload.kind, "username": username,
-         "secret": encrypt(payload.secret), "pass": encrypt(payload.passphrase)},
-    )
-    return {"id": cred_id, "name": payload.name, "kind": payload.kind, "username": username}
+                            f"Un identifiant nommé « {payload.name} » existe déjà avec un type différent")
+
+    if existing:
+        # Mise à jour de la clé existante
+        cred_id = existing["id"]
+        await execute(
+            "UPDATE credentials SET secret_enc = :s WHERE id = :id",
+            {"s": encrypt(payload.secret), "id": cred_id},
+        )
+    else:
+        cred_id = await execute(
+            """INSERT INTO credentials (name, kind, username, secret_enc, passphrase_enc)
+               VALUES (:name, :kind, :username, :secret, :pass) RETURNING id""",
+            {"name": payload.name, "kind": payload.kind, "username": username,
+             "secret": encrypt(payload.secret), "pass": encrypt(payload.passphrase)},
+        )
+
+    # Découverte automatique UniFi quand une clé API est créée
+    discovered = None
+    if payload.kind == "unifi" and payload.secret:
+        discovered = await _discover_unifi(payload.secret, cred_id, preferred_address=payload.address)
+
+    result = {"id": cred_id, "name": payload.name, "kind": payload.kind, "username": username,
+              "updated": existing is not None}
+    if discovered:
+        result["discovered"] = discovered
+    return result
 
 
 @router.patch("/credentials/{cred_id}")

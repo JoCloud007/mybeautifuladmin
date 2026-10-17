@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+import io
+import sys
+# Forcer UTF-8 sur stdout avant que uvicorn ne configure son logging
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", line_buffering=True)
+sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", line_buffering=True)
+
 import asyncio
 import contextlib
 import logging
@@ -12,21 +18,25 @@ from fastapi.responses import JSONResponse
 from .config import settings
 from .db import execute, fetch_one, wait_for_db
 from .agents import run_scheduler_loop as run_agents
+from .checks import engine as check_engine
 from .cloud import run_periodic as run_cloud
 from .remediation import run_loop as run_remediation
 from .audit import run_periodic as run_security_scan
 from .migrations import apply as apply_migrations
 from .poller import check_services, evaluate_alerts, poll_ai_endpoints, supervisor
 from .scheduler import run_scheduler
-from .routers import (agents, ai, auth, cloud, discovery, home, hosts, inventory, ipmi, monitoring,
-                      network, notifications, protection, proxmox, remediation, scheduler,
-                      security, services, stream, synology, terminal, updates)
+from .routers import (agents, ai, auth, checks, cloud, dashboards, discovery, home, hosts, inventory, ipmi,
+                      monitoring, mcp, network, notifications, protection, proxmox, prompt, remediation,
+                      scheduler, security, services, stream, synology, terminal, ubiquiti, ups, updates)
+from .routers import preferences as settings_router
 from .security import hash_password
 
+# Forcer UTF-8 sur le handler stdout — evite UnicodeEncodeError dans les conteneurs
+_stdout_handler = logging.StreamHandler(sys.stdout)
+_stdout_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)-16s %(message)s", datefmt="%H:%M:%S"))
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
-    format="%(asctime)s %(levelname)-7s %(name)-16s %(message)s",
-    datefmt="%H:%M:%S",
+    handlers=[_stdout_handler],
 )
 log = logging.getLogger("mba")
 
@@ -50,12 +60,26 @@ async def bootstrap_admin() -> None:
 
 
 async def register_local_docker() -> None:
-    """Si le socket Docker est monté, on s'auto-enregistre comme hôte."""
+    """Si le socket Docker est monté et que le setting est activé, on s'auto-enregistre comme hôte.
+    Si désactivé, on supprime l'hôte existant."""
     from .collectors.docker import socket_available
 
     if not socket_available():
         return
+
+    setting = await fetch_one("SELECT value FROM settings WHERE key = 'ui'")
+    val = setting.get("value") if setting else None
+    show = True if not isinstance(val, dict) else val.get("show_local_docker", True)
+
     existing = await fetch_one("SELECT id FROM hosts WHERE address = 'local' AND kind = 'docker'")
+
+    if not show:
+        if existing:
+            await supervisor.stop_worker(existing["id"])
+            await execute("DELETE FROM hosts WHERE id = :id", {"id": existing["id"]})
+            log.info("Hôte « Docker local » supprimé (affichage désactivé).")
+        return
+
     if existing:
         return
     await execute(
@@ -83,6 +107,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(run_remediation(), name="remediation"),
         asyncio.create_task(run_cloud(), name="cloud"),
     ])
+    await check_engine.start()
     log.info("Prêt — collecte toutes les %ss", settings.poll_interval)
     try:
         yield
@@ -90,8 +115,10 @@ async def lifespan(app: FastAPI):
         log.info("Arrêt…")
         for task in BACKGROUND:
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
+        BACKGROUND.clear()
+        await check_engine.stop()
         await supervisor.stop()
 
 
@@ -113,8 +140,10 @@ app.add_middleware(
 
 for module in (auth, hosts, inventory, monitoring, services, ai, agents, discovery,
                synology, proxmox, ipmi, protection, home, security, remediation,
-               notifications, network, cloud, scheduler, updates, terminal, stream):
+               notifications, network, cloud, scheduler, updates, terminal, stream, mcp, prompt,
+               ubiquiti, ups, dashboards, checks):
     app.include_router(module.router)
+app.include_router(settings_router.router)
 
 
 @app.get("/health", tags=["système"])
@@ -134,4 +163,4 @@ async def health() -> dict:
 @app.exception_handler(Exception)
 async def unhandled(request, exc: Exception) -> JSONResponse:
     log.exception("Erreur non gérée sur %s", request.url.path)
-    return JSONResponse(status_code=500, content={"detail": f"Erreur interne : {exc}"})
+    return JSONResponse(status_code=500, content={"detail": "Erreur interne"})

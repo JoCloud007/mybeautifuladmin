@@ -53,6 +53,19 @@ services:
       - "${WEB_PORT:-8888}:80"
     networks: [mba]
 
+  mcp:
+    build:
+      context: ./mcp
+    restart: unless-stopped
+    environment:
+      MBA_API_URL: http://api:8000
+      MBA_TOKEN: ${MCP_TOKEN:-}
+    ports:
+      - "${MCP_PORT:-3000}:3000"
+    networks: [mba]
+    stdin_open: true
+    tty: true
+
 volumes:
   db_data:
   api_keys:

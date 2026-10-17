@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import shlex
 import time
 
@@ -25,20 +26,25 @@ log = logging.getLogger("mba.actions")
 UPGRADE_SCRIPT = r"""
 set -e
 export DEBIAN_FRONTEND=noninteractive
+if command -v sudo >/dev/null 2>&1; then
+  SUDO="sudo"
+else
+  SUDO=""
+fi
 if command -v apt-get >/dev/null 2>&1; then
-  apt-get update
-  apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade
-  apt-get -y autoremove
+  $SUDO apt-get update
+  $SUDO apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade
+  $SUDO apt-get -y autoremove
 elif command -v dnf >/dev/null 2>&1; then
-  dnf -y upgrade --refresh
+  $SUDO dnf -y upgrade --refresh
 elif command -v yum >/dev/null 2>&1; then
-  yum -y update
+  $SUDO yum -y update
 elif command -v pacman >/dev/null 2>&1; then
-  pacman -Syu --noconfirm
+  $SUDO pacman -Syu --noconfirm
 elif command -v apk >/dev/null 2>&1; then
-  apk update && apk upgrade
+  $SUDO apk update && $SUDO apk upgrade
 elif command -v zypper >/dev/null 2>&1; then
-  zypper --non-interactive update
+  $SUDO zypper --non-interactive update
 else
   echo "Aucun gestionnaire de paquets reconnu"; exit 1
 fi
@@ -88,13 +94,13 @@ async def run_ssh_stream(host: dict, command: str, log_id: int, timeout: float =
         tasks = [asyncio.create_task(pump(proc.stdout)), asyncio.create_task(pump(proc.stderr))]
         try:
             await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
-            result = await proc.wait()
+            rc = await proc.wait()
         except asyncio.TimeoutError:
             for t in tasks:
                 t.cancel()
             proc.terminate()
             raise ActionError(f"Timeout après {timeout:.0f}s") from None
-    return result.exit_status or 0, "".join(buffer)
+    return rc or 0, "".join(buffer)
 
 
 async def upgrade_host(host: dict, username: str) -> dict:
@@ -123,21 +129,34 @@ async def _refresh_meta_later(host_id: int, delay: float = 5.0) -> None:
         worker.last_slow = 0
 
 
+async def _close_log_later(log_id: int, status: str, output: str, delay: float) -> None:
+    await asyncio.sleep(delay)
+    await _close_log(log_id, status, output)
+
+
 async def power_action(host: dict, action: str, username: str) -> dict:
     if action not in SYSTEM_ACTIONS:
         raise ActionError(f"Action inconnue : {action}")
     log_id = await _open_log(host["id"], action, None, username)
     _emit(log_id, f"→ {action} de {host['name']}\n")
+    delivered = False
     try:
         # La commande est détachée : la connexion tombe, c'est attendu.
         with contextlib.suppress(SSHError, asyncio.TimeoutError):
             await pool.run(host, SYSTEM_ACTIONS[action], timeout=8)
+            delivered = True
     finally:
         pool.drop(host["id"])
-    await _close_log(log_id, "success", f"{action} demandé")
+    if not delivered:
+        await _close_log(log_id, "failed", f"{action} échoué : hôte injoignable")
+        raise ActionError("Hôte injoignable")
+    # La machine redémarre : garder le log "running" un moment pour que
+    # l'UI continue d'afficher l'info même si l'utilisateur navigue ailleurs.
+    delay = 120.0 if action == "shutdown" else 90.0
+    asyncio.create_task(_close_log_later(log_id, "success", f"{action} demandé", delay))
     await log_event(host["id"], "warning", "action", f"{action.capitalize()} demandé sur {host['name']} par {username}")
     await execute("UPDATE hosts SET status='unknown' WHERE id=:id", {"id": host["id"]})
-    return {"log_id": log_id, "status": "success"}
+    return {"log_id": log_id, "status": "running"}
 
 
 async def service_action(host: dict, service: str, action: str, username: str) -> dict:
@@ -146,7 +165,17 @@ async def service_action(host: dict, service: str, action: str, username: str) -
     safe = shlex.quote(service)
     log_id = await _open_log(host["id"], f"systemctl {action}", service, username)
     try:
-        code, out, err = await pool.run_status(host, f"systemctl {action} {safe} 2>&1; systemctl is-active {safe}", 60)
+        # On capture le vrai code de sortie du premier systemctl,
+        # car le dernier `is-active` retourne non-zéro pour un service arrêté.
+        code, out, err = await pool.run_status(
+            host,
+            f"systemctl {action} {safe} 2>&1; echo 'EXIT:'\"$?\"; systemctl is-active {safe} || true",
+            60,
+        )
+        # Extraire le vrai exit code injecté par echo EXIT:$?
+        m = re.search(r"EXIT:(\d+)", out + err)
+        if m:
+            code = int(m.group(1))
     except SSHError as exc:
         await _close_log(log_id, "failed", str(exc))
         raise ActionError(str(exc)) from exc
@@ -217,9 +246,15 @@ async def pve_node_action(host: dict, node: str, action: str, username: str) -> 
         raise ActionError(str(exc)) from exc
     finally:
         await client.close()
-    await _close_log(log_id, "success", f"{action} demandé sur {node}")
+    if action in ("reboot", "shutdown"):
+        delay = 120.0 if action == "shutdown" else 90.0
+        asyncio.create_task(_close_log_later(log_id, "success", f"{action} demandé sur {node}", delay))
+        status = "running"
+    else:
+        await _close_log(log_id, "success", f"{action} demandé sur {node}")
+        status = "success"
     await log_event(host["id"], "warning", "action", f"{action} du nœud Proxmox {node} par {username}")
-    return {"log_id": log_id, "status": "success"}
+    return {"log_id": log_id, "status": status}
 
 
 # ----------------------------------------------------------------- Synology
@@ -240,10 +275,17 @@ async def syno_action(host: dict, action: str, username: str, package_id: str | 
         raise ActionError(str(exc)) from exc
     finally:
         await client.logout()
-    await _close_log(log_id, "success", output)
+    if action in ("reboot", "shutdown"):
+        # Garder le log "running" un moment pour que l'UI reflète l'action.
+        delay = 120.0 if action == "shutdown" else 90.0
+        asyncio.create_task(_close_log_later(log_id, "success", output, delay))
+        status = "running"
+    else:
+        await _close_log(log_id, "success", output)
+        status = "success"
     await log_event(host["id"], "warning" if action in ("reboot", "shutdown") else "info",
                     "action", f"{output} sur {host['name']} par {username}")
-    return {"log_id": log_id, "status": "success", "output": output}
+    return {"log_id": log_id, "status": status, "output": output}
 
 
 # ------------------------------------------------------------ commande libre

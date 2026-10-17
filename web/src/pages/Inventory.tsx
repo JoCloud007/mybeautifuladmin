@@ -33,7 +33,7 @@ import {
   useLocalState,
   useToast,
 } from '@/components/ui'
-import { download, get, patch, post } from '@/lib/api'
+import { del, download, get, patch, post } from '@/lib/api'
 import { ago, bytes, duration, KIND_LABEL } from '@/lib/format'
 
 const UNCATEGORIZED = 'Sans catégorie'
@@ -680,6 +680,7 @@ function EditModal({
   const [tech, setTech] = useState<Record<string, any>>({})
   const [busy, setBusy] = useState(false)
   const toast = useToast()
+  const confirm = useConfirm()
 
   const { data: credentials = [] } = useQuery({
     queryKey: ['credentials'],
@@ -743,6 +744,33 @@ function EditModal({
 
   const resetField = (key: string) => setTech({ ...tech, [key]: '' })
 
+  const remove = async () => {
+    if (!host) return
+    const ok = await confirm({
+      title: 'Supprimer cet hôte ?',
+      message: (
+        <>
+          <b className="text-mist-100">{host.name}</b> ({host.address}) sera retiré de l'inventaire
+          avec tout son historique de métriques. Cette action est irréversible.
+        </>
+      ),
+      confirmLabel: 'Supprimer',
+      danger: true,
+    })
+    if (!ok) return
+    setBusy(true)
+    try {
+      await del(`/hosts/${host.id}`)
+      toast('Hôte supprimé', 'ok')
+      onSaved()
+      onClose()
+    } catch (exc: any) {
+      toast(exc.message, 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <Modal
       open={!!host}
@@ -750,14 +778,20 @@ function EditModal({
       title={`Fiche · ${host?.name ?? ''}`}
       width="max-w-3xl"
       footer={
-        <>
-          <button className="btn-ghost" onClick={onClose}>
-            Annuler
+        <div className="flex justify-between w-full">
+          <button className="btn-danger" onClick={remove} disabled={busy}>
+            {busy ? <Spinner size={14} /> : <Trash2 size={15} />}
+            Supprimer
           </button>
-          <button className="btn-primary" onClick={save} disabled={busy}>
-            {busy ? <Spinner /> : 'Enregistrer'}
-          </button>
-        </>
+          <div className="flex gap-2">
+            <button className="btn-ghost" onClick={onClose}>
+              Annuler
+            </button>
+            <button className="btn-primary" onClick={save} disabled={busy}>
+              {busy ? <Spinner /> : 'Enregistrer'}
+            </button>
+          </div>
+        </div>
       }
     >
       <div className="space-y-4">
