@@ -34,6 +34,7 @@ TestFlight, dont l'archive poussée était 0.1(3).
 | 2026-09-12 | 0.1 | 4 | — | Numéro réécrit à la distribution (manageAppVersionAndBuildNumber, alors actif) — l'archive poussée était 0.1(3) | Poussé |
 | 2026-10-18 | 0.1 | 5 | `testflight-0.1-5` | UPS/NUT, UniFi, contrôles santé, dashboards personnalisés | Poussé (en traitement Apple) |
 | 2026-10-18 | 0.1 | 8 | — | Xcode Cloud (workflow « TestFlight », commit `45ff9e9`) — mêmes features, sans les correctifs Prompt Agent ; numéros 6 et 7 consommés par le bot (vérifier « Build Uploads ») | Poussé (Ready to Test) |
+| 2026-10-18 | 0.1 | 9 | `testflight-0.1-9` | Xcode Cloud (commit `1f8161e`) — features + correctifs Prompt Agent (icône, navigation) | Poussé (Ready to Test) — **à tester** |
 
 ## Pour chaque push
 
