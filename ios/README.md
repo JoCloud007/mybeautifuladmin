@@ -70,6 +70,19 @@ Apple traite la construction (quelques minutes) ; elle apparaît dans
 App Store Connect → TestFlight. Compléter le questionnaire de confidentialité
 si demandé, puis assigner la construction aux testeurs.
 
+### 5bis. Distribution aux testeurs
+
+- **Builds Xcode Cloud** : à ajouter **manuellement** au groupe de test —
+  limitation Apple documentée (« Xcode Cloud builds have to be manually
+  added ») : *App Store Connect → TestFlight → Build Groups → Math →
+  Builds → « + »*.
+- **Uploads « façon Xcode »** (Organizer ou `xcodebuild` +
+  `destination=upload`) : distribués **automatiquement** au groupe, grâce au
+  réglage « Automatic for Xcode Builds » du groupe.
+
+Sur l'iPhone, tirer l'écran TestFlight vers le bas après l'ajout pour voir la
+build apparaître.
+
 ### 6. Suivi des versions et builds
 
 - **Conserver l'IPA** : `ios/dist/MyBeautifulAdmin-<version>.<build>.ipa`

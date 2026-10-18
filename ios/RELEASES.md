@@ -22,6 +22,10 @@ touchant le dossier `ios` (trigger « Custom Conditions » : Any File from `ios`
 configuré le 2026-10-18), avec numérotation auto-incrémentée par le bot
 (6, 7, 8…) — ces builds ne suivent pas le `project.pbxproj`. Le numéro réel est
 celui affiché dans TestFlight. Un push sans changement iOS ne déclenche rien.
+Les builds du bot doivent être **ajoutées manuellement au groupe Math** pour
+atteindre les testeurs (limitation Apple : « Xcode Cloud builds have to be
+manually added ») — les uploads « façon Xcode », eux, y sont distribués
+automatiquement.
 
 **Numérotation portée par le repo** : `manageAppVersionAndBuildNumber` est à
 `false` dans `ios/exportOptions.plist`, donc la build sort avec exactement le
