@@ -3,7 +3,7 @@ import Foundation
 /// Nature d'une machine supervisée. Détermine ce qui est collecté, ce qui est
 /// affiché sur sa fiche et les actions proposées.
 enum HostKind: String, Codable, CaseIterable, Sendable {
-    case linux, proxmox, synology, docker, pbs, homeassistant, ipmi, generic
+    case linux, proxmox, synology, docker, pbs, homeassistant, ipmi, ups, generic
 
     var label: String {
         switch self {
@@ -14,6 +14,7 @@ enum HostKind: String, Codable, CaseIterable, Sendable {
         case .pbs: "Backup Server"
         case .homeassistant: "Home Assistant"
         case .ipmi: "IPMI / BMC"
+        case .ups: "Onduleur NUT"
         case .generic: "Générique"
         }
     }
@@ -27,6 +28,7 @@ enum HostKind: String, Codable, CaseIterable, Sendable {
         case .pbs: "archivebox"
         case .homeassistant: "house"
         case .ipmi: "cpu"
+        case .ups: "battery.100.bolt"
         case .generic: "network"
         }
     }
@@ -39,13 +41,14 @@ enum HostKind: String, Codable, CaseIterable, Sendable {
         case .pbs: 8007
         case .homeassistant: 8123
         case .ipmi: 443
+        case .ups: 3493
         case .generic: 80
         }
     }
 
     /// Un BMC n'a ni processeur ni système de fichiers : sa fiche ne montre pas
     /// les mêmes choses qu'un serveur Linux.
-    var hasSystemMetrics: Bool { self != .ipmi && self != .generic }
+    var hasSystemMetrics: Bool { self != .ipmi && self != .generic && self != .ups }
     var supportsTerminal: Bool { self == .linux || self == .docker }
     var supportsPackageUpgrade: Bool { self == .linux || self == .docker }
 }

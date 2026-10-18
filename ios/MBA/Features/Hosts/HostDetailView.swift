@@ -13,6 +13,7 @@ struct HostDetailView: View {
     @State private var range: MetricRange = .oneHour
     @State private var isLoadingHistory = false
     @State private var action = ActionRunner()
+    @State private var upsState: Loadable<UPSOverview> = .idle
 
     private var sample: [String: JSONValue] {
         // Le flux prime : il est plus frais que la réponse REST du chargement.
@@ -38,6 +39,8 @@ struct HostDetailView: View {
                         if !sample.gpus.isEmpty { gpuSection }
                         if !sample.temperatures.isEmpty || !sample.fans.isEmpty { sensorsSection }
                         if !sample.processes.isEmpty { processesSection }
+                    } else if host.kind == .ups, status == .online {
+                        upsSection
                     } else if status != .online {
                         unreachableSection(host)
                     }
@@ -456,6 +459,45 @@ struct HostDetailView: View {
         }
     }
 
+    // MARK: - Onduleurs (kind = ups)
+
+    /// Un hôte NUT n'a ni CPU, ni disque : sa fiche montre les onduleurs du
+    /// collecteur NUT, les mêmes cartes que l'écran Onduleurs.
+    private var upsSection: some View {
+        Group {
+            switch upsState {
+            case .idle, .loading:
+                ProgressView().controlSize(.large)
+                    .frame(maxWidth: .infinity, minHeight: 160)
+            case .failed(let error):
+                InlineErrorBanner(error: error) { Task { await loadUps() } }
+            case .loaded(let overview):
+                if let row = overview.ups.first(where: { $0.id == hostID }), !row.devices.isEmpty {
+                    ForEach(row.devices, id: \.name) { device in
+                        UPSDeviceCard(hostID: hostID, device: device, overviewLive: row.live)
+                    }
+                } else {
+                    EmptyState(title: "Aucun onduleur détecté sur ce serveur",
+                               message: "Le serveur NUT n'a renvoyé aucun onduleur pour l'instant.",
+                               symbol: "battery.100.bolt")
+                }
+            }
+        }
+    }
+
+    private func loadUps() async {
+        guard let client = session.client else { return }
+        upsState.begin()
+        do {
+            upsState = .loaded(try await client.get("/ups/overview"))
+        } catch let error as APIError {
+            if error.kind == .unauthorized { session.handleUnauthorized() }
+            if !error.isCancellation { upsState = .failed(error) }
+        } catch {
+            upsState = .failed(APIError.transport(error))
+        }
+    }
+
     // MARK: - Chargement
 
     private func load() async {
@@ -464,6 +506,7 @@ struct HostDetailView: View {
         do {
             let host: Host = try await client.get("/hosts/\(hostID)")
             state = .loaded(host)
+            if host.kind == .ups { await loadUps() }
         } catch let error as APIError {
             if error.kind == .unauthorized { session.handleUnauthorized() }
             if !error.isCancellation { state = .failed(error) }

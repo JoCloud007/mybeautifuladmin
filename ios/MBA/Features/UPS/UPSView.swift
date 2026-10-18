@@ -195,7 +195,7 @@ struct UPSView: View {
 
 /// Une carte par onduleur : état, jauges charge/autonomie/utilisation,
 /// mesures électriques et historique. Lecture seule.
-private struct UPSDeviceCard: View {
+struct UPSDeviceCard: View {
     let hostID: Int
     let device: UPSDevice
     let overviewLive: [String: Double]
