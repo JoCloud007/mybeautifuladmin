@@ -10,6 +10,8 @@
     <string>automatic</string>
     <key>stripSwiftSymbols</key>
     <true/>
+    <key>manageAppVersionAndBuildNumber</key>
+    <false/>
     <key>uploadBitcode</key>
     <false/>
     <key>uploadSymbols</key>
