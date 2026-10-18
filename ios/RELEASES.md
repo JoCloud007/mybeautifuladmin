@@ -19,7 +19,7 @@ TestFlight, dont l'archive poussée était 0.1(3).
 | 2026-09-11 | 0.1 | 2 | — | Avant ce journal (poussé via Organizer) | Poussé |
 | 2026-09-12 | 0.1 | 3 | — | Avant ce journal (poussé via Organizer) | Poussé |
 | 2026-09-12 | 0.1 | 4 | — | Numéro réécrit à la distribution (manageAppVersionAndBuildNumber, alors actif) — l'archive poussée était 0.1(3) | Poussé |
-| 2026-10-18 | 0.1 | 5 | `testflight-0.1-5` | UPS/NUT, UniFi, contrôles santé, dashboards personnalisés | Prêt à pousser |
+| 2026-10-18 | 0.1 | 5 | `testflight-0.1-5` | UPS/NUT, UniFi, contrôles santé, dashboards personnalisés | Poussé (en traitement Apple) |
 
 ## Pour chaque push
 
