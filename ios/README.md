@@ -50,7 +50,9 @@ xcodebuild -exportArchive -archivePath build/MyBeautifulAdmin.xcarchive \
 ```
 
 `ios/exportOptions.plist` fixe la méthode `app-store`, l'équipe `44K9348WTY`,
-la signature automatique et l'upload des symboles de debug.
+la signature automatique et l'upload des symboles de debug, et
+`manageAppVersionAndBuildNumber = false` : l'export ne réécrit pas les numéros,
+la build sort avec exactement le `CURRENT_PROJECT_VERSION` du `project.pbxproj`.
 
 ### 4. Pousser sur App Store Connect
 

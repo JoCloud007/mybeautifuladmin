@@ -8,16 +8,24 @@ marketing) et, une fois l'upload réussi, un tag git annoté
 La source de vérité reste **App Store Connect** (TestFlight) ; ce fichier
 permet de relier un build à un état du code sans ouvrir Xcode.
 
+**Numérotation portée par le repo** : `manageAppVersionAndBuildNumber` est à
+`false` dans `ios/exportOptions.plist`, donc la build sort avec exactement le
+`CURRENT_PROJECT_VERSION` du `project.pbxproj`. Avant le 2026-10-18, l'export
+réécrivait les numéros tout seul — d'où l'ancienne « build 4 » de TestFlight,
+qui venait en réalité d'une archive 0.1(3).
+
 | Date | Version | Build | Tag | Contenu | Statut |
 |---|---|---|---|---|---|
 | 2026-09-11 | 0.1 | 2 | — | Avant ce journal (poussé via Organizer) | Poussé |
-| 2026-09-12 | 0.1 | 3 | — | Avant ce journal (poussé via Organizer, 2 uploads) | Poussé |
-| 2026-10-18 | 0.1 | 4 | `testflight-0.1-4` | UPS/NUT, UniFi, contrôles santé, dashboards personnalisés | Prêt à pousser |
+| 2026-09-12 | 0.1 | 3 | — | Avant ce journal (poussé via Organizer) | Poussé |
+| 2026-09-12 | 0.1 | 4 | — | Numéro réécrit à la distribution depuis une archive 0.1(3) — le pbxproj n'a jamais porté 4 | Poussé |
+| 2026-10-18 | 0.1 | 5 | `testflight-0.1-5` | UPS/NUT, UniFi, contrôles santé, dashboards personnalisés | Prêt à pousser |
 
 ## Pour chaque push
 
 1. Incrémenter `CURRENT_PROJECT_VERSION` dans `project.pbxproj` (jamais
-   `MARKETING_VERSION` sans demande explicite).
+   `MARKETING_VERSION` sans demande explicite) — c'est lui qui donne le
+   numéro de la build.
 2. Archiver, exporter, uploader (voir `ios/README.md`).
 3. Conserver l'IPA : `ios/dist/MyBeautifulAdmin-<version>.<build>.ipa`
    (`dist/` est ignoré par git — artefact local, jamais versionné).
