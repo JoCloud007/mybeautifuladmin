@@ -76,7 +76,7 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
         case .discovery: "dot.radiowaves.left.and.right"
         case .ai: "brain"
         case .agents: "person.2.badge.gearshape"
-        case .prompt: "bubble.left.and.sparkles"
+        case .prompt: "bubble.left.and.text.bubble.right"
         case .mcp: "network.badge.shield.half.filled"
         case .events: "list.bullet.rectangle"
         case .settings: "gearshape"

@@ -114,21 +114,22 @@ private struct PhonePromptView: View {
     @Binding var editingSession: PromptSession?
 
     var body: some View {
-        NavigationStack {
-            SessionListView(
-                sessionsState: $sessionsState,
-                selectedSession: $selectedSession,
-                isCreating: $isCreating,
+        // Pas de NavigationStack ici : l'écran est poussé dans celui de la
+        // coquille (onglet ou « Plus »). Un stack imbriqué casse la navigation
+        // de la liste parente dès qu'on revient en arrière.
+        SessionListView(
+            sessionsState: $sessionsState,
+            selectedSession: $selectedSession,
+            isCreating: $isCreating,
+            editingSession: $editingSession
+        )
+        .navigationDestination(for: PromptSession.self) { session in
+            ChatScreen(
+                session: session,
+                detailState: $detailState,
+                runner: $runner,
                 editingSession: $editingSession
             )
-            .navigationDestination(for: PromptSession.self) { session in
-                ChatScreen(
-                    session: session,
-                    detailState: $detailState,
-                    runner: $runner,
-                    editingSession: $editingSession
-                )
-            }
         }
     }
 }
@@ -162,7 +163,7 @@ private struct PadPromptView: View {
                 )
             } else {
                 ContentUnavailableView("Sélectionne une conversation",
-                                       systemImage: "bubble.left.and.sparkles",
+                                       systemImage: "bubble.left.and.text.bubble.right",
                                        description: Text("Crée ou choisis une conversation pour discuter avec l'assistant de ton infrastructure."))
             }
         }
@@ -195,7 +196,7 @@ private struct SessionListView: View {
                         EmptyState(
                             title: "Aucune conversation",
                             message: "Crée une conversation pour discuter avec l'assistant de ton infrastructure.",
-                            symbol: "bubble.left.and.sparkles")
+                            symbol: "bubble.left.and.text.bubble.right")
                             .listRowBackground(Color.clear)
                     }
                 } else {
