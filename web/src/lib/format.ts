@@ -97,6 +97,7 @@ export const KIND_LABEL: Record<string, string> = {
   ipmi: 'IPMI / BMC',
   homeassistant: 'Home Assistant',
   pbs: 'Proxmox Backup',
+  ups: 'Onduleur NUT',
 }
 
 export const STATUS_STYLE: Record<string, string> = {

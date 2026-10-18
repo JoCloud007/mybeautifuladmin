@@ -14,6 +14,7 @@ export const DEFAULT_PORTS: Record<string, number> = {
   homeassistant: 8123,
   ipmi: 443,
   ubiquiti: 443,
+  ups: 3493,
   generic: 80,
 }
 
@@ -26,6 +27,7 @@ const KIND_HINT: Record<string, string> = {
   homeassistant: "Jeton d'accès longue durée, créé depuis ton profil Home Assistant.",
   ipmi: 'Contrôleur hors-bande (BMC). Utilise plutôt la page Hors-bande pour le configurer.',
   ubiquiti: "Clé d'API UniFi OS (rôle Read-only ou Admin), créée dans Paramètres → Contrôle d'accès.",
+  ups: 'Serveur NUT (Network UPS Tools) — lecture des onduleurs sur le port 3493. Aucun identifiant requis pour la lecture.',
   generic: 'Surveillance de la disponibilité d’un port TCP uniquement.',
 }
 
@@ -150,6 +152,7 @@ export function AddHostModal({
               <option value="pbs">Proxmox Backup Server</option>
               <option value="homeassistant">Home Assistant</option>
               <option value="ubiquiti">Ubiquiti UniFi</option>
+              <option value="ups">Onduleur (NUT)</option>
               <option value="generic">Générique (port TCP)</option>
             </select>
           </div>

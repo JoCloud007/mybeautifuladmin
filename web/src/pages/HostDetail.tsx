@@ -78,6 +78,12 @@ function templateFor(host: any, sample: any): HostTemplate {
     }
   }
 
+  // Un serveur NUT n'a pas d'historique système ni de méta machine : la fiche
+  // UPS porte sa propre matière (onduleurs, jauges, historique batterie/charge).
+  if (kind === 'ups') {
+    return { live: 'os', tabs: [{ id: 'live', label: 'Onduleurs' }] }
+  }
+
   const tabs: { id: Tab; label: string }[] = [
     { id: 'live', label: 'Temps réel' },
     { id: 'history', label: 'Historique' },
@@ -533,6 +539,16 @@ function LiveTab({ hostId, sample, kind, gpus }: { hostId: number; sample: any; 
     return <DockerOnlyTab hostId={hostId} sample={sample} />
   }
 
+  // Un onduleur n'a ni CPU, ni mémoire, ni disque : la matière de la fiche est
+  // celle que porte le collecteur NUT (devices[], ups.*), rendue par UpsPanel.
+  if (kind === 'ups') {
+    return (
+      <div className="space-y-4">
+        <UpsPanel hostId={hostId} sample={sample} />
+      </div>
+    )
+  }
+
   return (
     <div className="space-y-4">
       <div className="panel p-4">
@@ -744,8 +760,6 @@ function LiveTab({ hostId, sample, kind, gpus }: { hostId: number; sample: any; 
       )}
 
       {kind === 'synology' && <SynologyStorage sample={sample} />}
-
-      {kind === 'ups' && <UpsPanel hostId={hostId} sample={sample} />}
     </div>
   )
 }
