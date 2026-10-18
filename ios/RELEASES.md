@@ -10,15 +10,15 @@ permet de relier un build à un état du code sans ouvrir Xcode.
 
 **Numérotation portée par le repo** : `manageAppVersionAndBuildNumber` est à
 `false` dans `ios/exportOptions.plist`, donc la build sort avec exactement le
-`CURRENT_PROJECT_VERSION` du `project.pbxproj`. Avant le 2026-10-18, l'export
-réécrivait les numéros tout seul — d'où l'ancienne « build 4 » de TestFlight,
-qui venait en réalité d'une archive 0.1(3).
+`CURRENT_PROJECT_VERSION` du `project.pbxproj`. Avant le 2026-10-18, la
+distribution réécrivait les numéros tout seul — d'où l'ancienne « build 4 » de
+TestFlight, dont l'archive poussée était 0.1(3).
 
 | Date | Version | Build | Tag | Contenu | Statut |
 |---|---|---|---|---|---|
 | 2026-09-11 | 0.1 | 2 | — | Avant ce journal (poussé via Organizer) | Poussé |
 | 2026-09-12 | 0.1 | 3 | — | Avant ce journal (poussé via Organizer) | Poussé |
-| 2026-09-12 | 0.1 | 4 | — | Numéro réécrit à la distribution depuis une archive 0.1(3) — le pbxproj n'a jamais porté 4 | Poussé |
+| 2026-09-12 | 0.1 | 4 | — | Numéro réécrit à la distribution (manageAppVersionAndBuildNumber, alors actif) — l'archive poussée était 0.1(3) | Poussé |
 | 2026-10-18 | 0.1 | 5 | `testflight-0.1-5` | UPS/NUT, UniFi, contrôles santé, dashboards personnalisés | Prêt à pousser |
 
 ## Pour chaque push
