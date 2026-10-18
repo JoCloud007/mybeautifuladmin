@@ -1,24 +1,41 @@
 import SwiftUI
 
+/// Tableau de bord personnalisé : le rendu suit le layout persisté
+/// (`GET /dashboards/default`), pas une page figée.
+///
+/// Cinq types de tuiles sont rendus : statistiques (sur `GET /overview`, plus
+/// le score de `GET /monitoring/health` pour la tuile « Santé »), hôte
+/// individuel (`HostCard`), groupe d'hôtes (tri actuel : hors ligne, dégradé,
+/// puis nom), journal d'activité (alertes acquittables + évènements) et capteur
+/// Home Assistant (temps réel via `LiveStore`, repli sur `GET /home`,
+/// opacité 60 % et liseré rouge quand l'entité est indisponible). La tuile
+/// « Santé » est réinjectée si le layout ne la contient plus — sans jamais
+/// modifier le layout persisté. Tout se recharge au `.task` et au tirage vers
+/// le bas — jamais de minuteur.
 struct DashboardView: View {
     @Environment(SessionStore.self) private var session
     @Environment(LiveStore.self) private var live
 
-    @State private var state: Loadable<Overview> = .idle
+    @State private var overviewState: Loadable<Overview> = .idle
+    @State private var layout: [Tile] = DashboardDefaults.tiles
+    @State private var health: HealthSummary?
+    @State private var home: HomeOverview?
+    @State private var actionError: APIError?
     @State private var selectedHost: Host?
+    @State private var isEditingLayout = false
+
+    /// Le layout tel qu'affiché : la tuile « Santé » en plus si elle manque.
+    private var tiles: [Tile] { DashboardLayout.withHealthTile(layout) }
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Metrics.sectionSpacing) {
-                if let error = state.error, state.value != nil {
+                if let error = overviewState.error ?? actionError, overviewState.value != nil {
                     InlineErrorBanner(error: error) { Task { await load() } }
                 }
-                if let overview = state.value {
-                    summary(overview.summary)
-                    if !overview.alerts.isEmpty { alerts(overview.alerts) }
-                    hosts(overview.hosts)
-                    if !overview.events.isEmpty { events(overview.events) }
-                } else if state.isFailed, let error = state.error {
+                if let overview = overviewState.value {
+                    tileGrid(overview)
+                } else if overviewState.isFailed, let error = overviewState.error {
                     ErrorState(error: error) { Task { await load() } }
                         .frame(maxWidth: .infinity, minHeight: 320)
                 } else {
@@ -32,9 +49,28 @@ struct DashboardView: View {
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("Tableau de bord")
-        .toolbar { ToolbarItem(placement: .topBarTrailing) { ConnectionIndicator() } }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) { ConnectionIndicator() }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Personnaliser", systemImage: "slider.horizontal.3") {
+                    isEditingLayout = true
+                }
+            }
+        }
         .refreshable { await load() }
         .task { await load() }
+        // Une tuile capteur ajoutée depuis l'éditeur a besoin du repli
+        // `GET /home` tant que le flux temps réel n'a rien reçu.
+        .onChange(of: layout) { _, _ in
+            Task {
+                guard home == nil, let client = session.client,
+                      tiles.contains(where: { $0.type == .hassEntity }) else { return }
+                await loadHome(client)
+            }
+        }
+        .sheet(isPresented: $isEditingLayout) {
+            DashboardEditView(layout: $layout)
+        }
         .navigationDestination(item: $selectedHost) { host in
             HostDetailView(hostID: host.id, fallbackName: host.name)
         }
@@ -46,69 +82,170 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Sections
+    // MARK: - Grille de tuiles
 
-    private func summary(_ summary: Overview.Summary) -> some View {
-        VStack(spacing: Metrics.spacing) {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 2),
-                      spacing: 10) {
-                StatTile(value: "\(summary.hostsOnline)",
-                         label: "Machines en ligne",
-                         symbol: "server.rack",
-                         tint: Palette.ok,
-                         trailing: "/ \(summary.hostsTotal)")
-                StatTile(value: "\(summary.containersRunning)",
-                         label: "Conteneurs actifs",
-                         symbol: "shippingbox",
-                         tint: .accentColor,
-                         trailing: "/ \(summary.containersTotal)")
-                StatTile(value: Format.percent(summary.cpuAverage, digits: 0),
-                         label: "CPU moyen",
-                         symbol: "cpu",
-                         tint: Palette.severity(summary.cpuAverage))
-                StatTile(value: Format.percent(summary.memoryAverage, digits: 0),
-                         label: "Mémoire moyenne",
-                         symbol: "memorychip",
-                         tint: Palette.severity(summary.memoryAverage))
+    /// Grille 2 colonnes : une largeur 1 occupe une colonne, une largeur 2 ou
+    /// plus occupe toute la rangée.
+    private func tileGrid(_ overview: Overview) -> some View {
+        let rows = chunked(tiles)
+        return VStack(alignment: .leading, spacing: 10) {
+            ForEach(rows.indices, id: \.self) { index in
+                tileRow(rows[index], overview: overview)
             }
+        }
+    }
 
-            HStack(spacing: 10) {
-                if summary.hostsOffline > 0 {
-                    StatTile(value: "\(summary.hostsOffline)", label: "Hors ligne",
-                             symbol: "exclamationmark.triangle", tint: Palette.danger)
+    private func tileRow(_ row: [Tile], overview: Overview) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            ForEach(row) { tile in
+                tileView(tile, overview: overview)
+                    .frame(maxWidth: .infinity)
+            }
+            // Une tuile de largeur 1 seule sur sa rangée garde sa demi-largeur.
+            if row.count == 1, row[0].w < 2 {
+                Color.clear.frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    /// Regroupe les tuiles en rangées : les largeurs 1 vont par deux, les
+    /// largeurs 2 et plus occupent une rangée complète.
+    private func chunked(_ tiles: [Tile]) -> [[Tile]] {
+        var rows: [[Tile]] = []
+        var pair: [Tile] = []
+        for tile in tiles {
+            if tile.w >= 2 {
+                if !pair.isEmpty { rows.append(pair); pair = [] }
+                rows.append([tile])
+            } else {
+                pair.append(tile)
+                if pair.count == 2 { rows.append(pair); pair = [] }
+            }
+        }
+        if !pair.isEmpty { rows.append(pair) }
+        return rows
+    }
+
+    @ViewBuilder
+    private func tileView(_ tile: Tile, overview: Overview) -> some View {
+        switch tile.type {
+        case .stat:
+            statTile(tile, summary: overview.summary)
+        case .host:
+            hostTile(tile, hosts: overview.hosts)
+        case .hostsGroup:
+            hostsGroupTile(tile, hosts: overview.hosts)
+        case .events:
+            eventsTile(tile, overview: overview)
+        case .hassEntity:
+            HassEntityTile(tile: tile, home: home)
+        case .unknown:
+            EmptyView()
+        }
+    }
+
+    // MARK: - Tuiles statistiques
+
+    private func statTile(_ tile: Tile, summary: Overview.Summary) -> StatTile {
+        let metric = tile.metric ?? "hosts"
+        switch metric {
+        case "hosts":
+            return StatTile(value: "\(summary.hostsOnline)",
+                            label: tile.title ?? DashboardDefaults.statTitle(metric),
+                            symbol: "server.rack",
+                            tint: summary.hostsOffline > 0 ? Palette.danger : Palette.ok,
+                            trailing: "/ \(summary.hostsTotal)")
+        case "cpu":
+            return StatTile(value: Format.percent(summary.cpuAverage, digits: 0),
+                            label: tile.title ?? DashboardDefaults.statTitle(metric),
+                            symbol: "cpu",
+                            tint: Palette.severity(summary.cpuAverage))
+        case "ram":
+            return StatTile(value: Format.percent(summary.memoryAverage, digits: 0),
+                            label: tile.title ?? DashboardDefaults.statTitle(metric),
+                            symbol: "memorychip",
+                            tint: Palette.severity(summary.memoryAverage))
+        case "containers":
+            return StatTile(value: "\(summary.containersRunning)",
+                            label: tile.title ?? DashboardDefaults.statTitle(metric),
+                            symbol: "shippingbox",
+                            tint: .accentColor,
+                            trailing: "/ \(summary.containersTotal)")
+        case "services":
+            return StatTile(value: "\(summary.servicesUp)",
+                            label: tile.title ?? DashboardDefaults.statTitle(metric),
+                            symbol: "globe",
+                            tint: summary.servicesDown > 0 ? Palette.warn : Palette.ok,
+                            trailing: "/ \(summary.servicesTotal)")
+        case "updates":
+            return StatTile(value: "\(summary.updatesPending)",
+                            label: tile.title ?? DashboardDefaults.statTitle(metric),
+                            symbol: "arrow.down.circle",
+                            tint: summary.updatesPending > 0 ? Palette.warn : Palette.ok)
+        case "health":
+            return healthTile(tile)
+        default:
+            return StatTile(value: Format.placeholder,
+                            label: tile.title ?? metric,
+                            symbol: "questionmark.circle",
+                            tint: Palette.idle)
+        }
+    }
+
+    /// Tuile « Santé » : score moyen du parc (`GET /monitoring/health`) et
+    /// constats critiques actifs.
+    private func healthTile(_ tile: Tile) -> StatTile {
+        let score = health?.avgScore
+        return StatTile(value: score.map { Format.number($0, digits: 0) } ?? Format.placeholder,
+                        label: tile.title ?? DashboardDefaults.statTitle("health"),
+                        symbol: "heart.text.square",
+                        tint: score.map { Palette.score(Int($0.rounded())) } ?? Palette.idle,
+                        trailing: healthCaption)
+    }
+
+    private var healthCaption: String {
+        guard let health else { return "score indisponible" }
+        if health.critical > 0 {
+            return Format.plural(health.critical, "constat critique actif", "constats critiques actifs")
+        }
+        return "aucun constat critique"
+    }
+
+    // MARK: - Tuiles hôtes
+
+    private func hostTile(_ tile: Tile, hosts: [Host]) -> some View {
+        Group {
+            if let host = hosts.first(where: { $0.id == tile.hostID }) {
+                Button {
+                    selectedHost = host
+                } label: {
+                    HostCard(host: host)
                 }
-                if summary.servicesTotal > 0 {
-                    StatTile(value: "\(summary.servicesUp)", label: "Services OK",
-                             symbol: "globe",
-                             tint: summary.servicesDown > 0 ? Palette.warn : Palette.ok,
-                             trailing: "/ \(summary.servicesTotal)")
-                }
-                if summary.updatesPending > 0 {
-                    StatTile(value: "\(summary.updatesPending)", label: "Mises à jour",
-                             symbol: "arrow.down.circle", tint: Palette.warn)
+                .buttonStyle(.plain)
+            } else {
+                SectionBox {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Hôte introuvable")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Il a peut-être été supprimé de l'inventaire.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
     }
 
-    private func alerts(_ alerts: [Alert]) -> some View {
-        SectionBox("Alertes en cours", symbol: "bell.badge",
-                   accessory: AnyView(
-                    NavigationLink(value: Destination.alerts) {
-                        Text("Tout voir").font(.caption)
-                    })) {
-            VStack(spacing: 10) {
-                ForEach(alerts.prefix(4)) { alert in
-                    AlertRow(alert: alert)
-                }
-            }
+    private func hostsGroupTile(_ tile: Tile, hosts: [Host]) -> some View {
+        let filtered: [Host]
+        if let kind = tile.metric {
+            filtered = hosts.filter { $0.kind.rawValue == kind }
+        } else {
+            filtered = hosts
         }
-    }
-
-    private func hosts(_ hosts: [Host]) -> some View {
-        VStack(alignment: .leading, spacing: Metrics.spacing) {
+        return VStack(alignment: .leading, spacing: Metrics.spacing) {
             HStack {
-                Text("Machines")
+                Text(tile.title ?? groupTitle(tile))
                     .font(.headline)
                 Spacer()
                 NavigationLink(value: Destination.hosts) {
@@ -116,14 +253,14 @@ struct DashboardView: View {
                 }
             }
 
-            if hosts.isEmpty {
+            if filtered.isEmpty {
                 SectionBox {
                     EmptyState(title: "Aucune machine",
                                message: "Ajoute un premier équipement depuis la console web, ou lance une découverte réseau.",
                                symbol: "server.rack")
                 }
             } else {
-                ForEach(sorted(hosts)) { host in
+                ForEach(sorted(filtered)) { host in
                     Button {
                         selectedHost = host
                     } label: {
@@ -133,6 +270,11 @@ struct DashboardView: View {
                 }
             }
         }
+    }
+
+    private func groupTitle(_ tile: Tile) -> String {
+        guard let kind = tile.metric else { return "Machines" }
+        return HostKind(rawValue: kind)?.label ?? kind
     }
 
     /// Ce qui ne va pas remonte en tête : hors ligne, puis dégradé, puis le reste.
@@ -156,19 +298,53 @@ struct DashboardView: View {
         }
     }
 
-    private func events(_ events: [EventItem]) -> some View {
-        SectionBox("Derniers évènements", symbol: "list.bullet.rectangle",
-                   accessory: AnyView(
-                    NavigationLink(value: Destination.events) {
-                        Text("Journal").font(.caption)
-                    })) {
-            VStack(spacing: 0) {
-                ForEach(events.prefix(6)) { event in
-                    EventRow(event: event)
-                    if event.id != events.prefix(6).last?.id {
-                        Divider().padding(.vertical, 6)
+    // MARK: - Tuile journal d'activité
+
+    private func eventsTile(_ tile: Tile, overview: Overview) -> some View {
+        VStack(alignment: .leading, spacing: Metrics.sectionSpacing) {
+            if !overview.alerts.isEmpty {
+                SectionBox("Alertes en cours", symbol: "bell.badge",
+                           accessory: AnyView(
+                            NavigationLink(value: Destination.alerts) {
+                                Text("Tout voir").font(.caption)
+                            })) {
+                    VStack(spacing: 10) {
+                        ForEach(overview.alerts.prefix(4)) { alert in
+                            AlertRow(alert: alert, onAck: { ack(alert) })
+                        }
                     }
                 }
+            }
+
+            SectionBox(tile.title ?? "Derniers évènements", symbol: "list.bullet.rectangle",
+                       accessory: AnyView(
+                        NavigationLink(value: Destination.events) {
+                            Text("Journal").font(.caption)
+                        })) {
+                VStack(spacing: 0) {
+                    ForEach(overview.events.prefix(6)) { event in
+                        EventRow(event: event)
+                        if event.id != overview.events.prefix(6).last?.id {
+                            Divider().padding(.vertical, 6)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Acquitte une alerte (`POST /alerts/{id}/ack`) puis recharge l'écran.
+    private func ack(_ alert: Alert) {
+        Task {
+            guard let client = session.client else { return }
+            do {
+                let _: JSONValue = try await client.post("/alerts/\(alert.id)/ack")
+                await load()
+            } catch let error as APIError {
+                if error.kind == .unauthorized { session.handleUnauthorized() }
+                if !error.isCancellation { actionError = error }
+            } catch {
+                actionError = APIError.transport(error)
             }
         }
     }
@@ -177,18 +353,239 @@ struct DashboardView: View {
 
     private func load() async {
         guard let client = session.client else { return }
-        state.begin()
+        await loadLayout(client)
+        await loadOverview(client)
+        await loadHealth(client)
+        if tiles.contains(where: { $0.type == .hassEntity }) {
+            await loadHome(client)
+        }
+    }
+
+    private func loadLayout(_ client: APIClient) async {
         do {
-            let overview: Overview = try await client.get("/overview")
-            state = .loaded(overview)
+            let response: DashboardLayout = try await client.get("/dashboards/default")
+            // Un layout vide laisserait un écran vide : le défaut du serveur
+            // fait foi, la personnalisation commence après le premier ajout.
+            if !response.layout.isEmpty { layout = response.layout }
         } catch let error as APIError {
             if error.kind == .unauthorized { session.handleUnauthorized() }
-            if !error.isCancellation { state = .failed(error) }
+            if !error.isCancellation { actionError = error }
         } catch {
-            state = .failed(APIError.transport(error))
+            actionError = APIError.transport(error)
+        }
+    }
+
+    private func loadOverview(_ client: APIClient) async {
+        overviewState.begin()
+        do {
+            let overview: Overview = try await client.get("/overview")
+            overviewState = .loaded(overview)
+            actionError = nil
+        } catch let error as APIError {
+            if error.kind == .unauthorized { session.handleUnauthorized() }
+            if !error.isCancellation { overviewState = .failed(error) }
+        } catch {
+            overviewState = .failed(APIError.transport(error))
+        }
+    }
+
+    private func loadHealth(_ client: APIClient) async {
+        do {
+            let response: HealthOverview = try await client.get("/monitoring/health")
+            health = response.summary
+        } catch {
+            // La tuile « Santé » affiche « score indisponible » en repli.
+        }
+    }
+
+    private func loadHome(_ client: APIClient) async {
+        do {
+            home = try await client.get("/home")
+        } catch {
+            // Les capteurs basculent sur « En attente de données du hub… ».
         }
     }
 }
+
+// MARK: - Layout par défaut
+
+/// La disposition canonique — copie conforme de `default_layout()`
+/// (api/app/routers/dashboards.py). Sert de repli quand le layout n'est pas
+/// encore chargé et de référence au bouton « Réinitialiser ».
+enum DashboardDefaults {
+    static let tiles: [Tile] = [
+        Tile(id: "stat-hosts", type: .stat, metric: "hosts"),
+        Tile(id: "stat-cpu", type: .stat, metric: "cpu"),
+        Tile(id: "stat-ram", type: .stat, metric: "ram"),
+        Tile(id: "stat-containers", type: .stat, metric: "containers"),
+        Tile(id: "stat-services", type: .stat, metric: "services"),
+        Tile(id: "stat-updates", type: .stat, metric: "updates"),
+        Tile(id: "hosts-all", type: .hostsGroup, w: 2),
+        Tile(id: "events", type: .events, w: 2),
+    ]
+
+    /// Libellé d'une métrique `stat` — le wording de l'écran d'origine.
+    static func statTitle(_ metric: String) -> String {
+        switch metric {
+        case "hosts": "Machines en ligne"
+        case "cpu": "CPU moyen"
+        case "ram": "Mémoire moyenne"
+        case "containers": "Conteneurs actifs"
+        case "services": "Services OK"
+        case "updates": "Mises à jour"
+        case "health": "Santé"
+        default: metric
+        }
+    }
+
+    static func symbol(for tile: Tile) -> String {
+        symbol(type: tile.type, metric: tile.metric)
+    }
+
+    static func symbol(type: TileType, metric: String? = nil) -> String {
+        switch type {
+        case .stat:
+            switch metric {
+            case "hosts": return "server.rack"
+            case "cpu": return "cpu"
+            case "ram": return "memorychip"
+            case "containers": return "shippingbox"
+            case "services": return "globe"
+            case "updates": return "arrow.down.circle"
+            case "health": return "heart.text.square"
+            default: return "chart.bar"
+            }
+        case .hassEntity:
+            return "house"
+        case .hostsGroup:
+            return "square.grid.2x2"
+        case .events:
+            return "list.bullet.rectangle"
+        case .host:
+            return "server.rack"
+        case .unknown:
+            return "questionmark.square"
+        }
+    }
+}
+
+// MARK: - Santé du parc
+
+/// Résumé de `GET /monitoring/health` — seul `summary` intéresse la tuile
+/// « Santé » : score moyen du parc et constats critiques actifs.
+private struct HealthSummary: Decodable, Sendable {
+    var avgScore: Double?
+    var critical: Int
+
+    enum CodingKeys: String, CodingKey {
+        case critical
+        case avgScore = "avg_score"
+    }
+
+    init(avgScore: Double? = nil, critical: Int = 0) {
+        self.avgScore = avgScore
+        self.critical = critical
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        avgScore = try? c.decode(Double.self, forKey: .avgScore)
+        critical = (try? c.decode(Int.self, forKey: .critical)) ?? 0
+    }
+}
+
+private struct HealthOverview: Decodable, Sendable {
+    var summary: HealthSummary
+
+    enum CodingKeys: String, CodingKey {
+        case summary
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        summary = (try? c.decode(HealthSummary.self, forKey: .summary)) ?? HealthSummary()
+    }
+}
+
+// MARK: - Tuile capteur Home Assistant
+
+/// État live d'une entité Home Assistant, lu dans l'échantillon du hub
+/// (`LiveStore.sample(for:)`), avec repli sur `GET /home`. Indisponible →
+/// opacité 60 % et liseré rouge, comme la console web.
+private struct HassEntityTile: View {
+    let tile: Tile
+    var home: HomeOverview?
+    @Environment(LiveStore.self) private var live
+
+    private var entity: HomeEntity? {
+        liveEntity()
+            ?? home?.hubs.first(where: { $0.id == tile.hostID })?
+                .entities.first(where: { $0.entityID == tile.entityID })
+    }
+
+    /// L'entité lue du flux temps réel du hub, sinon nil.
+    private func liveEntity() -> HomeEntity? {
+        guard let hostID = tile.hostID,
+              let entities = live.sample(for: hostID)["entities"]?.arrayValue,
+              let raw = entities.first(where: { $0["entity_id"]?.stringValue == tile.entityID }),
+              let data = try? APIClient.encoder.encode(raw)
+        else { return nil }
+        return try? APIClient.decoder.decode(HomeEntity.self, from: data)
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            if let entity {
+                Circle()
+                    .fill(entity.available ? Palette.ok : Palette.danger)
+                    .frame(width: 7, height: 7)
+                    .padding(.top, 6)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(tile.title ?? entity.name)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                    Text(entity.displayState)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(entity.available ? Color.primary : Palette.danger)
+                        .lineLimit(1)
+                    Text(entity.changed.map { Format.ago($0) } ?? tile.entityID ?? Format.placeholder)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: entity.symbol)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Capteur Home Assistant")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(tile.entityID ?? Format.placeholder)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text("En attente de données du hub…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(Metrics.cardPadding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
+        .opacity(entity?.available == false ? 0.6 : 1)
+        .overlay {
+            if entity?.available == false {
+                RoundedRectangle(cornerRadius: Metrics.cardRadius)
+                    .stroke(Palette.danger.opacity(0.35), lineWidth: 1)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Lignes partagées
 
 /// Témoin de connexion au flux temps réel, dans la barre de navigation.
 struct ConnectionIndicator: View {
@@ -210,6 +607,7 @@ struct ConnectionIndicator: View {
 
 struct AlertRow: View {
     let alert: Alert
+    var onAck: (() -> Void)?
 
     var body: some View {
         HStack(spacing: 10) {
@@ -236,6 +634,15 @@ struct AlertRow: View {
                 Text(Format.number(value, digits: 1))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(alert.severity.color)
+            }
+            if let onAck {
+                Button(action: onAck) {
+                    Image(systemName: "checkmark.shield")
+                        .imageScale(.small)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.tint)
+                .accessibilityLabel("Acquitter l'alerte")
             }
         }
         .accessibilityElement(children: .combine)

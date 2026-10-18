@@ -6,9 +6,9 @@ import SwiftUI
 /// suffisent au quotidien et le reste vit sous « Plus », regroupé par thème.
 enum Destination: String, CaseIterable, Identifiable, Hashable {
     case dashboard, hosts, containers, alerts
-    case monitoring, network, services, inventory
-    case security, protection
-    case proxmox, synology, ipmi, home, cloud
+    case monitoring, network, services, inventory, checks
+    case security, protection, ups
+    case proxmox, synology, ipmi, home, cloud, unifi
     case terminal, updates, scheduler, remediation, discovery
     case ai, agents, prompt, mcp
     case events, settings
@@ -25,13 +25,16 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
         case .network: "Réseau"
         case .services: "Services web"
         case .inventory: "Inventaire"
+        case .checks: "Contrôles"
         case .security: "Sécurité"
         case .protection: "Sauvegardes"
+        case .ups: "Onduleurs"
         case .proxmox: "Proxmox"
         case .synology: "Synology"
         case .ipmi: "Hors-bande"
         case .home: "Domotique"
         case .cloud: "Cloud public"
+        case .unifi: "UniFi"
         case .terminal: "Terminal"
         case .updates: "Mises à jour"
         case .scheduler: "Planificateur"
@@ -56,13 +59,16 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
         case .network: "network"
         case .services: "globe"
         case .inventory: "list.clipboard"
+        case .checks: "checklist"
         case .security: "shield.lefthalf.filled"
         case .protection: "externaldrive.badge.timemachine"
+        case .ups: "battery.100.bolt"
         case .proxmox: "square.stack.3d.up"
         case .synology: "externaldrive.connected.to.line.below"
         case .ipmi: "cpu"
         case .home: "house"
         case .cloud: "cloud"
+        case .unifi: "wifi.router"
         case .terminal: "terminal"
         case .updates: "arrow.down.circle"
         case .scheduler: "calendar.badge.clock"
@@ -82,9 +88,9 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
 
     /// Regroupement thématique de « Plus » et de la barre latérale iPad.
     static let groups: [(title: String, items: [Destination])] = [
-        ("Supervision", [.monitoring, .network, .services, .inventory]),
-        ("Sûreté", [.security, .protection]),
-        ("Plateformes", [.proxmox, .synology, .ipmi, .home, .cloud]),
+        ("Supervision", [.monitoring, .network, .services, .inventory, .checks]),
+        ("Sûreté", [.security, .protection, .ups]),
+        ("Plateformes", [.proxmox, .synology, .ipmi, .home, .cloud, .unifi]),
         ("Opérations", [.terminal, .updates, .scheduler, .remediation, .discovery]),
         ("Intelligence", [.ai, .agents, .prompt, .mcp]),
         ("Système", [.events, .settings]),
