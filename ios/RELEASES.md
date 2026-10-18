@@ -8,6 +8,14 @@ marketing) et, une fois l'upload réussi, un tag git annoté
 La source de vérité reste **App Store Connect** (TestFlight) ; ce fichier
 permet de relier un build à un état du code sans ouvrir Xcode.
 
+**Numéros jamais réutilisés** : `CURRENT_PROJECT_VERSION` doit rester
+**strictement supérieur à tout numéro consommé sur App Store Connect** pour la
+version — y compris les builds du bot et les uploads échoués (un numéro uploadé
+est consommé même si le traitement échoue). Le 2026-10-18 : 2 à 8 consommés et
+la build Xcode Cloud en cours allait consommer 9 → pbxproj à 10. Avant toute
+archive **manuelle** (les livraisons normales passent par le bot), vérifier le
+numéro max affiché dans TestFlight et incrémenter au-delà.
+
 **Xcode Cloud** : le workflow « TestFlight » (App Store Connect) build et
 upload automatiquement à chaque push sur `main`, avec numérotation
 auto-incrémentée par le bot (6, 7, 8…) — ces builds ne suivent pas le
