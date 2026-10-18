@@ -16,10 +16,12 @@ la build Xcode Cloud en cours allait consommer 9 → pbxproj à 10. Avant toute
 archive **manuelle** (les livraisons normales passent par le bot), vérifier le
 numéro max affiché dans TestFlight et incrémenter au-delà.
 
-**Xcode Cloud** : le workflow « TestFlight » (App Store Connect) build et
-upload automatiquement à chaque push sur `main`, avec numérotation
-auto-incrémentée par le bot (6, 7, 8…) — ces builds ne suivent pas le
-`project.pbxproj`. Le numéro réel est celui affiché dans TestFlight.
+**Xcode Cloud** : le workflow « TestFlight » (en place depuis le 2026-09-12,
+App Store Connect) build et upload automatiquement à tout push sur `main`
+touchant le dossier `ios` (trigger « Custom Conditions » : Any File from `ios`,
+configuré le 2026-10-18), avec numérotation auto-incrémentée par le bot
+(6, 7, 8…) — ces builds ne suivent pas le `project.pbxproj`. Le numéro réel est
+celui affiché dans TestFlight. Un push sans changement iOS ne déclenche rien.
 
 **Numérotation portée par le repo** : `manageAppVersionAndBuildNumber` est à
 `false` dans `ios/exportOptions.plist`, donc la build sort avec exactement le
