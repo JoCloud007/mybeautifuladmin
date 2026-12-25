@@ -39,9 +39,11 @@ struct RFBPixelFormat: Equatable, Sendable {
     var redMaximum: Int = 255
     var greenMaximum: Int = 255
     var blueMaximum: Int = 255
-    var redShift: Int = 16
-    var greenShift: Int = 8
-    var blueShift: Int = 0
+    // En big-endian, des décalages 24/16/8 donnent les octets [R, G, B, X] :
+    // c'est l'ordre que `CGImage` attend et que `blit` recopie sans conversion.
+    var redShift: Int = 24
+    var greenShift: Int = 16
+    var blueShift: Int = 8
 }
 
 extension RFBPixelFormat {
@@ -172,8 +174,26 @@ final class RFBClient {
     func ingest(_ data: Data) -> [Effect] {
         buffer.append(contentsOf: data)
         var effects: [Effect] = []
+        if buffer.count > bufferLimit {
+            buffer.removeAll()
+            fail("Flux RFB trop volumineux.", &effects)
+            return effects
+        }
         while process(&effects) {}
         return effects
+    }
+
+    /// Plafond du tampon : au plus une trame complète. Pendant la poignée de
+    /// main, un mégaoctet suffit ; une fois l'écran connu, il faut pouvoir tenir
+    /// un rectangle Raw plein écran (largeur × hauteur × octets par pixel).
+    private var bufferLimit: Int {
+        switch stage {
+        case .ready:
+            return max(1 << 20, framebuffer.width * framebuffer.height
+                * sourceFormat.bytesPerPixel + (64 << 10))
+        case .version, .security, .challenge, .securityResult, .serverInit, .failed:
+            return 1 << 20
+        }
     }
 
     /// Un tour de lecture : vrai si des octets ont été consommés.
@@ -215,22 +235,18 @@ final class RFBClient {
             }
             guard buffer.count >= 1 + count else { return false }
             let offered = (0..<count).map { byte(1 + $0) }
-            let chosen: Int
-            if offered.contains(2) {
-                // VNC Auth d'abord : c'est ce que Proxmox propose dès qu'un
-                // ticket est posé, et le ticket *est* le mot de passe.
-                chosen = 2
-            } else if offered.contains(1) {
-                chosen = 1
-            } else {
+            // Seul le type 2 (VNC Auth) est accepté : c'est celui que Proxmox
+            // propose avec le ticket, qui joue le rôle de mot de passe. Le type
+            // 1 (« None ») laisserait entrer sans preuve d'identité.
+            guard offered.contains(2) else {
                 consume(1 + count)
-                fail("Aucun type de sécurité RFB utilisable (offerts : "
-                     + offered.map { String($0) }.joined(separator: ", ") + ").", &effects)
+                fail("Authentification VNC (type 2) requise — le serveur propose : "
+                     + offered.map { String($0) }.joined(separator: ", ") + ".", &effects)
                 return false
             }
             consume(1 + count)
-            effects.append(.send(Data([UInt8(chosen)])))
-            stage = chosen == 2 ? .challenge : .securityResult
+            effects.append(.send(Data([2])))
+            stage = .challenge
             return true
 
         case .challenge:
@@ -319,7 +335,8 @@ final class RFBClient {
                 guard buffer.count >= 8 else { return false }
                 let length = bigEndian32(4)
                 guard buffer.count >= 8 + length else { return false }
-                let text = String(decoding: buffer[8..<(8 + length)], as: UTF8.self)
+                let text = String(bytes: buffer[8..<(8 + length)], encoding: .isoLatin1)
+                    ?? String(decoding: buffer[8..<(8 + length)], as: UTF8.self)
                 consume(8 + length)
                 effects.append(.cutText(text))
                 return true
@@ -350,6 +367,22 @@ final class RFBClient {
                 return true
             }
             fail("Encodage RFB \(encoding) non géré.", &effects)
+            return false
+        }
+
+        // Un rectangle de taille nulle ne porte aucune donnée.
+        if width == 0 || height == 0 {
+            consume(12)
+            completeRectangle(&effects)
+            return true
+        }
+
+        // Un rectangle hors écran ou démesuré ne doit jamais faire attendre
+        // d'octets au-delà de la trame maximale légitime.
+        guard x >= 0, y >= 0,
+              x + width <= framebuffer.width, y + height <= framebuffer.height,
+              width * height <= Self.maximumPixels else {
+            fail("Rectangle RFB hors de l'écran (\(x), \(y) — \(width) × \(height)).", &effects)
             return false
         }
 
@@ -460,7 +493,12 @@ final class RFBClient {
 
     /// type 6 — presse-papiers vers l'invité (ISO 8859-1 côté RFB).
     func cutText(_ text: String) -> Data {
-        let bytes = Array(text.utf8)
+        // RFB 3.8 transporte le presse-papiers en ISO 8859-1 : un caractère
+        // hors de cette page (emoji, €…) est remplacé par « ? » plutôt que
+        // d'envoyer des octets UTF-8 que l'invité décoderait de travers.
+        let bytes: [UInt8] = text.unicodeScalars.map { scalar in
+            scalar.value <= 0xFF ? UInt8(scalar.value) : UInt8(ascii: "?")
+        }
         var data = Data([6, 0, 0, 0])
         data.append(contentsOf: bigEndianBytes(bytes.count, width: 4))
         data.append(contentsOf: bytes)

@@ -99,12 +99,20 @@ final class RFBConnection {
         configuration.timeoutIntervalForRequest = 0
         configuration.shouldUseExtendedBackgroundIdleMode = true
 
-        let delegate = RFBTransportDelegate(host: profile.url?.host()) { [weak self] in
-            Task { @MainActor in self?.markOpen() }
-        }
-        self.delegate = delegate
-        let urlSession = URLSession(configuration: configuration, delegate: delegate,
+        // Un certificat non vérifié n'est accepté que si l'utilisateur l'a
+        // explicitement coché pour ce serveur, comme pour le terminal et l'API.
+        let urlSession: URLSession
+        if profile.allowsUntrustedCertificates {
+            let delegate = RFBTransportDelegate(host: profile.url?.host()) { [weak self] in
+                Task { @MainActor in self?.markOpen() }
+            }
+            self.delegate = delegate
+            urlSession = URLSession(configuration: configuration, delegate: delegate,
                                     delegateQueue: nil)
+        } else {
+            self.delegate = nil
+            urlSession = URLSession(configuration: configuration)
+        }
         session = urlSession
 
         // `URLSessionWebSocketTask` n'offre pas de réglage de sous-protocole :
