@@ -9,6 +9,7 @@ struct ProtectionView: View {
     @Environment(SessionStore.self) private var session
 
     @State private var state: Loadable<ProtectionOverview> = .idle
+    @State private var showsAddSource = false
     @State private var sources: ProtectionSources?
     @State private var tab: ProtectionTab = .items
     @State private var search = ""
@@ -56,6 +57,14 @@ struct ProtectionView: View {
         .navigationDestination(for: Int.self) { hostID in
             HostDetailView(hostID: hostID, fallbackName: "Machine")
         }
+        // Le formulaire d'hôte est celui de Machines : seule la liste des types
+        // est réduite aux trois plateformes qui savent sauvegarder. La machine
+        // est créée par `POST /hosts`, comme n'importe quelle autre.
+        .sheet(isPresented: $showsAddSource) {
+            HostFormView(allowedKinds: [.pbs, .synology, .proxmox], initialKind: .pbs) { _ in
+                await load()
+            }
+        }
         .actionResult(runner)
     }
 
@@ -70,8 +79,10 @@ struct ProtectionView: View {
         Section {
             EmptyState(
                 title: "Aucune source de sauvegarde",
-                message: "Enregistre depuis la console web ton Proxmox Backup Server (port 8007, jeton d'API), ton hyperviseur PVE pour lire ses vzdump, ou ton NAS Synology pour ses tâches Hyper Backup.",
-                symbol: "archivebox")
+                message: "Déclare ton Proxmox Backup Server (port 8007, jeton d'API), ton hyperviseur PVE pour lire ses vzdump, ou ton NAS Synology pour ses tâches Hyper Backup. MBA crée la machine dans le parc dans la foulée.",
+                symbol: "archivebox",
+                actionTitle: "Déclarer une source",
+                action: { showsAddSource = true })
                 .listRowBackground(Color.clear)
         }
     }

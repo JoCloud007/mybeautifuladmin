@@ -15,6 +15,7 @@ struct AgentsView: View {
     @State private var search = ""
     @State private var runner = ActionRunner()
     @State private var isCreating = false
+    @State private var editing: Agent?
 
     var body: some View {
         List {
@@ -52,17 +53,19 @@ struct AgentsView: View {
         }
         .sheet(isPresented: $isCreating) {
             if let catalog {
-                AgentEditor(catalog: catalog) { payload in
-                    guard let client = session.client else { return }
-                    let _: JSONValue = try await client.post("/agents", body: payload)
-                    await load()
-                }
+                AgentEditor(catalog: catalog, agent: nil) { await load() }
+            }
+        }
+        .sheet(item: $editing) { agent in
+            if let catalog {
+                AgentEditor(catalog: catalog, agent: agent) { await load() }
             }
         }
         .navigationDestination(for: Agent.self) { agent in
             AgentDetailView(agent: agent,
                             onRun: { confirmRun(agent) },
                             onToggle: { await toggle(agent) },
+                            onEdit: { editing = agent },
                             onDelete: { confirmDelete(agent) },
                             onDecide: { proposal, approve in decide(proposal, approve: approve) })
         }

@@ -15,6 +15,7 @@ struct HomeAutomationView: View {
     @State private var search = ""
     @State private var filter: HomeFilter = .all
     @State private var runner = ActionRunner()
+    @State private var isAdding = false
 
     var body: some View {
         List {
@@ -28,13 +29,16 @@ struct HomeAutomationView: View {
                     Section {
                         EmptyState(
                             title: "Aucune instance",
-                            message: "Rattache une instance Home Assistant pour suivre l'état de la maison depuis MBA.\n\nL'ajout demande un jeton d'accès longue durée : il se fait depuis la console web.",
-                            symbol: "house")
+                            message: "Rattache une instance Home Assistant pour suivre l'état de la maison depuis MBA : entités injoignables, piles à plat, automatisations coupées.\n\nIl faut un jeton d'accès longue durée, créé dans ton profil Home Assistant.",
+                            symbol: "house",
+                            actionTitle: "Ajouter une instance",
+                            action: { isAdding = true })
                             .listRowBackground(Color.clear)
                     }
                 } else if let hub = activeHub(overview) {
                     hubPicker(overview)
                     summarySection(hub)
+                    hubActions(hub)
                     entitySections(hub: hub, labels: overview.domainLabels)
                 }
             }
@@ -51,6 +55,14 @@ struct HomeAutomationView: View {
         .searchable(text: $search, prompt: "Entité, pièce, état")
         .refreshable { await load() }
         .task { await load() }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Nouvelle instance", systemImage: "plus") { isAdding = true }
+            }
+        }
+        .sheet(isPresented: $isAdding) {
+            HubEditorView { await load() }
+        }
         .navigationDestination(for: HomeEntity.self) { entity in
             if let hub = state.value.flatMap(activeHub) {
                 EntityDetailView(hub: hub, entity: entity,
@@ -130,6 +142,36 @@ struct HomeAutomationView: View {
         .listRowBackground(Color.clear)
     }
 
+    // MARK: - L'instance elle-même
+
+    /// Trois gestes sur l'instance : ouvrir son interface, tester la liaison,
+    /// la retirer. Le reste de l'écran ne parle que de ses entités.
+    private func hubActions(_ hub: HomeHub) -> some View {
+        Section {
+            if let url = hub.interfaceURL {
+                Link(destination: url) {
+                    Label("Ouvrir l'interface Home Assistant", systemImage: "safari")
+                }
+            }
+
+            Button {
+                test(hub)
+            } label: {
+                Label("Tester la liaison", systemImage: "wifi")
+            }
+
+            Button(role: .destructive) {
+                confirmDelete(hub)
+            } label: {
+                Label("Retirer l'instance", systemImage: "trash")
+            }
+        } header: {
+            Text("Instance · \(hub.endpoint)")
+        } footer: {
+            Text("Retirer une instance efface ses entités et son historique dans MBA. Rien n'est modifié dans Home Assistant.")
+        }
+    }
+
     // MARK: - Entités
 
     @ViewBuilder
@@ -196,6 +238,35 @@ struct HomeAutomationView: View {
             Task { await runner.run(command.label, operation: operation) }
         }
         Task { await reloadSoon() }
+    }
+
+    private func test(_ hub: HomeHub) {
+        Task {
+            await runner.run("Test de la liaison") { [client = session.client] in
+                guard let client else { return nil }
+                let result: HomeTestResult = try await client.post("/home/\(hub.id)/test")
+                // Un hub muet n'est pas une erreur de l'application : le
+                // serveur dit ce qui a échoué, on le rend tel quel.
+                return result.detail ?? (result.ok ? "Home Assistant répond." : "Instance muette.")
+            }
+            await load()
+        }
+    }
+
+    private func confirmDelete(_ hub: HomeHub) {
+        runner.confirm(
+            "Retirer « \(hub.name) » ?",
+            message: "L'instance sort du parc avec ses entités et son historique dans MBA. Rien n'est supprimé dans Home Assistant : la maison continue de fonctionner.",
+            confirmLabel: "Retirer"
+        ) { [client = session.client] in
+            guard let client else { return nil }
+            try await client.delete("/home/\(hub.id)")
+            return "Instance retirée."
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            await load()
+        }
     }
 
     // MARK: - Données

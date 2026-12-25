@@ -1,11 +1,118 @@
 import Charts
 import SwiftUI
 
+/// Monitoring : le mur temps réel, la comparaison entre machines, les
+/// capteurs et la santé du parc (journal, montages, sauvegardes, processus).
+///
+/// Un seul écran, six onglets — comme la console web — et deux entrées vers
+/// les écrans voisins qui gardent leur place : « Contrôles » et « Alertes ».
+struct MonitoringView: View {
+    @State private var tab: MonitoringTab = .live
+
+    var body: some View {
+        VStack(spacing: 0) {
+            tabStrip
+            switch tab {
+            case .live: LiveWallView()
+            case .compare: MonitoringCompareView()
+            case .sensors: SensorsView()
+            case .logs: HealthLogsView()
+            case .mounts: HealthMountsView()
+            case .processes: HealthProcessesView()
+            }
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("Monitoring")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - Onglets
+
+    /// Les onglets défilent horizontalement : à sept entrées, un sélecteur
+    /// segmenté tronquerait les libellés sur iPhone.
+    private var tabStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(MonitoringTab.allCases) { entry in
+                    FilterChip(title: entry.title, symbol: entry.symbol, isOn: tab == entry) {
+                        tab = entry
+                    }
+                }
+                Divider()
+                    .frame(height: 22)
+                    .padding(.horizontal, 2)
+                NavigationLink {
+                    ChecksView()
+                } label: {
+                    linkChip("Contrôles", symbol: "checklist")
+                }
+                .buttonStyle(.plain)
+                NavigationLink {
+                    AlertsView()
+                } label: {
+                    linkChip("Alertes", symbol: "bell")
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+        }
+        .scrollClipDisabled()
+        .background(.bar)
+    }
+
+    private func linkChip(_ title: String, symbol: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol).imageScale(.small)
+            Text(title)
+            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.background.secondary, in: Capsule())
+        .foregroundStyle(.primary)
+    }
+}
+
+/// Les six onglets de l'écran Monitoring, dans l'ordre de la console web.
+enum MonitoringTab: String, CaseIterable, Identifiable, Sendable {
+    case live, compare, sensors, logs, mounts, processes
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .live: "Temps réel"
+        case .compare: "Comparer"
+        case .sensors: "Capteurs"
+        case .logs: "Logs & anomalies"
+        case .mounts: "Montages & backups"
+        case .processes: "Processus"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .live: "dot.radiowaves.left.and.right"
+        case .compare: "chart.xyaxis.line"
+        case .sensors: "thermometer.medium"
+        case .logs: "text.alignleft"
+        case .mounts: "externaldrive"
+        case .processes: "cpu"
+        }
+    }
+}
+
+// MARK: - Comparer
+
 /// Comparaison de métriques entre machines.
 ///
 /// C'est l'écran qui répond à « lequel de mes serveurs sature ? » : une métrique,
-/// plusieurs hôtes superposés sur la même échelle.
-struct MonitoringView: View {
+/// plusieurs hôtes superposés sur la même échelle. Sans sélection explicite,
+/// toutes les machines du catalogue sont comparées ; les étiquettes permettent
+/// de comparer « toute la prod » d'un seul geste.
+struct MonitoringCompareView: View {
     @Environment(SessionStore.self) private var session
     @Environment(LiveStore.self) private var live
 
@@ -14,6 +121,7 @@ struct MonitoringView: View {
     @State private var isLoadingSeries = false
     @State private var seriesError: APIError?
 
+    /// Vide = toutes les machines (comme la console web).
     @State private var selectedHosts: Set<Int> = []
     @State private var selectedMetrics: [String] = ["cpu.usage"]
     @State private var range: MetricRange = .oneHour
@@ -24,11 +132,10 @@ struct MonitoringView: View {
             LazyVStack(alignment: .leading, spacing: Metrics.sectionSpacing) {
                 if let catalog = catalog.value {
                     controls(catalog)
-                    if selectedHosts.isEmpty {
-                        EmptyState(title: "Aucune machine choisie",
-                                   message: "Sélectionne au moins une machine pour tracer ses métriques.",
-                                   symbol: "chart.xyaxis.line",
-                                   actionTitle: "Choisir") { showsPicker = true }
+                    if activeHosts(catalog).isEmpty {
+                        EmptyState(title: "Aucune machine supervisée",
+                                   message: "Ajoute une machine et laisse passer une sonde pour voir ses métriques ici.",
+                                   symbol: "chart.xyaxis.line")
                             .frame(minHeight: 240)
                     } else {
                         liveRow(catalog)
@@ -43,17 +150,6 @@ struct MonitoringView: View {
             }
             .padding(.horizontal)
             .padding(.bottom, Metrics.sectionSpacing)
-        }
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle("Monitoring")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink {
-                    SensorsView()
-                } label: {
-                    Label("Capteurs", systemImage: "thermometer.medium")
-                }
-            }
         }
         .refreshable {
             await loadCatalog()
@@ -83,6 +179,29 @@ struct MonitoringView: View {
             }
             .pickerStyle(.segmented)
 
+            // Comparer un groupe plutôt que machine par machine : re-cliquer sur
+            // l'étiquette remet la sélection à zéro (= tout comparer).
+            if !tagCounts(catalog).isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Sélectionner par étiquette")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(tagCounts(catalog), id: \.tag) { entry in
+                                FilterChip(title: "\(entry.tag) \(entry.count)",
+                                           isOn: isSelected(tag: entry.tag, in: catalog)) {
+                                    selectByTag(entry.tag, in: catalog)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .scrollClipDisabled()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             Button {
                 showsPicker = true
             } label: {
@@ -109,9 +228,43 @@ struct MonitoringView: View {
         }
     }
 
+    /// Étiquettes réellement portées par des machines du catalogue, les plus
+    /// fréquentes d'abord.
+    private func tagCounts(_ catalog: MonitoringCatalog) -> [(tag: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for host in catalog.hosts {
+            for tag in host.tags { counts[tag, default: 0] += 1 }
+        }
+        return counts
+            .map { (tag: $0.key, count: $0.value) }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.tag < $1.tag }
+    }
+
+    private func hostsFor(tag: String, in catalog: MonitoringCatalog) -> Set<Int> {
+        Set(catalog.hosts.filter { $0.tags.contains(tag) }.map(\.id))
+    }
+
+    private func isSelected(tag: String, in catalog: MonitoringCatalog) -> Bool {
+        let ids = hostsFor(tag: tag, in: catalog)
+        return !ids.isEmpty && ids == selectedHosts
+    }
+
+    private func selectByTag(_ tag: String, in catalog: MonitoringCatalog) {
+        let ids = hostsFor(tag: tag, in: catalog)
+        selectedHosts = ids == selectedHosts ? [] : ids
+    }
+
+    /// Sélection effective : vide = tout le catalogue, comme la console web.
+    private func activeHosts(_ catalog: MonitoringCatalog) -> [MonitoringCatalog.CatalogHost] {
+        selectedHosts.isEmpty
+            ? catalog.hosts
+            : catalog.hosts.filter { selectedHosts.contains($0.id) }
+    }
+
     private func hostsSummary(_ catalog: MonitoringCatalog) -> String {
-        let names = catalog.hosts.filter { selectedHosts.contains($0.id) }.map(\.name)
+        let names = activeHosts(catalog).map(\.name)
         if names.isEmpty { return "Aucune machine" }
+        if selectedHosts.isEmpty { return "Toutes les machines (\(names.count))" }
         if names.count <= 2 { return names.joined(separator: ", ") }
         return "\(names[0]), \(names[1]) et \(names.count - 2) autre\(names.count - 2 > 1 ? "s" : "")"
     }
@@ -132,7 +285,7 @@ struct MonitoringView: View {
             let descriptor = MonitoringCatalog.descriptor(
                 for: selectedMetrics.first ?? "cpu.usage", in: catalog.catalog)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 10)], spacing: 10) {
-                ForEach(orderedHosts(catalog)) { host in
+                ForEach(activeHosts(catalog)) { host in
                     let value = live.metric(descriptor.metric, for: host.id)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(host.name)
@@ -156,10 +309,6 @@ struct MonitoringView: View {
         }
     }
 
-    private func orderedHosts(_ catalog: MonitoringCatalog) -> [MonitoringCatalog.CatalogHost] {
-        catalog.hosts.filter { selectedHosts.contains($0.id) }
-    }
-
     // MARK: - Graphiques
 
     private func chartsSection(_ catalog: MonitoringCatalog) -> some View {
@@ -175,7 +324,7 @@ struct MonitoringView: View {
                     let descriptor = MonitoringCatalog.descriptor(for: metric, in: catalog.catalog)
                     SectionBox(descriptor.label, symbol: "chart.xyaxis.line") {
                         ComparisonChart(descriptor: descriptor,
-                                        hosts: orderedHosts(catalog),
+                                        hosts: activeHosts(catalog),
                                         series: series)
                     }
                 }
@@ -198,16 +347,6 @@ struct MonitoringView: View {
         do {
             let response: MonitoringCatalog = try await client.get("/monitoring/catalog")
             catalog = .loaded(response)
-            if selectedHosts.isEmpty {
-                // Première ouverture : on ne retient que les machines qui
-                // remontent la métrique affichée par défaut. Les autres n'auraient
-                // donné qu'une tuile « — » et aucune courbe.
-                let metric = selectedMetrics.first ?? "cpu.usage"
-                selectedHosts = Set(response.hosts
-                    .filter { $0.hostStatus == .online && $0.metrics.contains(metric) }
-                    .prefix(4)
-                    .map(\.id))
-            }
         } catch let error as APIError {
             if error.kind == .unauthorized { session.handleUnauthorized() }
             if !error.isCancellation { catalog = .failed(error) }
@@ -217,7 +356,15 @@ struct MonitoringView: View {
     }
 
     private func loadSeries() async {
-        guard let client = session.client, !selectedHosts.isEmpty, !selectedMetrics.isEmpty else {
+        guard let client = session.client,
+              let catalog = catalog.value,
+              !selectedMetrics.isEmpty
+        else {
+            series = nil
+            return
+        }
+        let hostIDs = activeHosts(catalog).map(\.id)
+        guard !hostIDs.isEmpty else {
             series = nil
             return
         }
@@ -226,10 +373,10 @@ struct MonitoringView: View {
         defer { isLoadingSeries = false }
         do {
             series = try await client.get("/monitoring/series", query: [
-                "hosts": selectedHosts.sorted().map(String.init).joined(separator: ","),
+                "hosts": hostIDs.sorted().map(String.init).joined(separator: ","),
                 "metrics": selectedMetrics.joined(separator: ","),
                 "range": range.rawValue,
-                "points": "240",
+                "points": "400",
             ])
         } catch let error as APIError {
             if !error.isCancellation { seriesError = error }
@@ -341,7 +488,15 @@ private struct MonitoringPicker: View {
     /// Métriques réellement disponibles sur au moins une machine choisie —
     /// proposer le reste ne mènerait qu'à des graphiques vides.
     private var availableMetrics: Set<String> {
-        Set(catalog.hosts.filter { selectedHosts.contains($0.id) }.flatMap(\.metrics))
+        Set(effectiveHosts.flatMap(\.metrics))
+    }
+
+    /// Vide = tout le catalogue : la feuille doit alors montrer exactement ce
+    /// qui sera tracé.
+    private var effectiveHosts: [MonitoringCatalog.CatalogHost] {
+        selectedHosts.isEmpty
+            ? catalog.hosts
+            : catalog.hosts.filter { selectedHosts.contains($0.id) }
     }
 
     var body: some View {
@@ -373,12 +528,17 @@ private struct MonitoringPicker: View {
                                 }
                             }
                         }
-                        .disabled(host.metrics.isEmpty)
+                        .disabled(host.metrics.isEmpty && !selectedHosts.contains(host.id))
+                    }
+                    if !selectedHosts.isEmpty {
+                        Button("Tout comparer") { selectedHosts = [] }
                     }
                 } header: {
                     Text("Machines")
                 } footer: {
-                    Text("Une machine sans métrique collectée dans les 30 dernières minutes n'est pas proposée.")
+                    Text(selectedHosts.isEmpty
+                         ? "Aucune sélection : toutes les machines sont comparées."
+                         : "Une machine sans métrique collectée dans les 30 dernières minutes n'est pas proposée.")
                 }
 
                 Section("Métriques") {

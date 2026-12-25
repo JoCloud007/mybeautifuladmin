@@ -68,7 +68,9 @@ final class TerminalEmulator {
     /// application plein écran occupe le terminal.
     private var mainScreen: (grid: [[TerminalCell]], cursor: (Int, Int))?
 
-    private static let scrollbackLimit = 2000
+    /// Profondeur de l'historique conservé. Réglable depuis les préférences du
+    /// terminal : au-delà de quelques milliers de lignes, la mémoire compte.
+    private(set) var scrollbackLimit = 2000
 
     private enum ParserState {
         case ground
@@ -462,9 +464,15 @@ final class TerminalEmulator {
     }
 
     private func trimScrollback() {
-        if scrollback.count > Self.scrollbackLimit {
-            scrollback.removeFirst(scrollback.count - Self.scrollbackLimit)
+        if scrollback.count > scrollbackLimit {
+            scrollback.removeFirst(scrollback.count - scrollbackLimit)
         }
+    }
+
+    /// Change la profondeur de l'historique et rogne immédiatement ce qui dépasse.
+    func setScrollbackLimit(_ limit: Int) {
+        scrollbackLimit = max(0, limit)
+        trimScrollback()
     }
 
     // MARK: - Effacements

@@ -123,6 +123,145 @@ struct NetworkAsset: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+/// Réponse de `GET /network/history` : ce qui est apparu, ce qui a été détecté,
+/// et jusqu'où la collecte a été continue sur la période.
+struct NetworkHistory: Decodable, Sendable {
+    var events: [Event]
+    var appeared: [Appearance]
+    var detected: [Detection]
+    var continuity: [Continuity]
+    var days: Int
+
+    enum CodingKeys: String, CodingKey {
+        case events, appeared, discovered, availability, days
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        events = (try? c.decode([Event].self, forKey: .events)) ?? []
+        appeared = (try? c.decode([Appearance].self, forKey: .appeared)) ?? []
+        detected = (try? c.decode([Detection].self, forKey: .discovered)) ?? []
+        continuity = (try? c.decode([Continuity].self, forKey: .availability)) ?? []
+        days = (try? c.decode(Int.self, forKey: .days)) ?? 30
+    }
+
+    /// Évènement de collecte ou d'inventaire rattaché au réseau.
+    struct Event: Decodable, Identifiable, Hashable, Sendable {
+        var time: Date?
+        var level: String
+        var source: String
+        var message: String
+        var hostName: String?
+        var address: String?
+
+        var id: String { "\(time?.timeIntervalSince1970 ?? 0)-\(source)-\(message.prefix(24))" }
+
+        enum CodingKeys: String, CodingKey {
+            case time, level, source, message, address
+            case hostName = "host_name"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            time = try c.decodeIfPresent(Date.self, forKey: .time)
+            level = (try? c.decode(String.self, forKey: .level)) ?? "info"
+            source = (try? c.decode(String.self, forKey: .source)) ?? "—"
+            message = (try? c.decode(String.self, forKey: .message)) ?? ""
+            hostName = try c.decodeIfPresent(String.self, forKey: .hostName)
+            address = try c.decodeIfPresent(String.self, forKey: .address)
+        }
+    }
+
+    /// Machine déclarée dans MBA pendant la période.
+    struct Appearance: Decodable, Identifiable, Hashable, Sendable {
+        var name: String
+        var address: String
+        var kind: String
+        var createdAt: Date?
+
+        var id: String { "\(address)-\(createdAt?.timeIntervalSince1970 ?? 0)" }
+
+        enum CodingKeys: String, CodingKey {
+            case name, address, kind
+            case createdAt = "created_at"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            name = (try? c.decode(String.self, forKey: .name)) ?? "—"
+            address = (try? c.decode(String.self, forKey: .address)) ?? ""
+            kind = (try? c.decode(String.self, forKey: .kind)) ?? "generic"
+            createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
+        }
+    }
+
+    /// Adresse repérée par la découverte, adoptée ou non.
+    struct Detection: Decodable, Identifiable, Hashable, Sendable {
+        var address: String
+        var hostname: String?
+        var guessedKind: String?
+        var seenAt: Date?
+        var adopted: Bool
+        var source: String?
+
+        var id: String { "\(address)-\(seenAt?.timeIntervalSince1970 ?? 0)" }
+
+        var label: String { hostname?.isEmpty == false ? hostname! : address }
+        var isTailscale: Bool { source == "tailscale" }
+
+        enum CodingKeys: String, CodingKey {
+            case address, hostname, adopted, source
+            case guessedKind = "guessed_kind"
+            case seenAt = "seen_at"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            address = (try? c.decode(String.self, forKey: .address)) ?? ""
+            hostname = try c.decodeIfPresent(String.self, forKey: .hostname)
+            guessedKind = try c.decodeIfPresent(String.self, forKey: .guessedKind)
+            seenAt = try c.decodeIfPresent(Date.self, forKey: .seenAt)
+            adopted = (try? c.decode(Bool.self, forKey: .adopted)) ?? false
+            source = try c.decodeIfPresent(String.self, forKey: .source)
+        }
+    }
+
+    /// Continuité de la collecte : un trou dans les points révèle une coupure.
+    struct Continuity: Decodable, Identifiable, Hashable, Sendable {
+        var hostID: Int
+        var name: String
+        var points: Int
+        var firstPoint: Date?
+        var lastPoint: Date?
+
+        var id: Int { hostID }
+
+        enum CodingKeys: String, CodingKey {
+            case name, points
+            case hostID = "id"
+            case firstPoint = "first_point"
+            case lastPoint = "last_point"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            hostID = (try? c.decode(Int.self, forKey: .hostID)) ?? 0
+            name = (try? c.decode(String.self, forKey: .name)) ?? "—"
+            points = (try? c.decode(Int.self, forKey: .points)) ?? 0
+            firstPoint = try c.decodeIfPresent(Date.self, forKey: .firstPoint)
+            lastPoint = try c.decodeIfPresent(Date.self, forKey: .lastPoint)
+        }
+    }
+}
+
+/// Fenêtres proposées par l'onglet Historique du réseau.
+enum NetworkHistoryWindow: Int, CaseIterable, Identifiable, Sendable {
+    case week = 7, month = 30, quarter = 90
+
+    var id: Int { rawValue }
+    var label: String { "\(rawValue) jours" }
+}
+
 /// Regroupements acceptés par `GET /network?group_by=`.
 enum NetworkGrouping: String, CaseIterable, Identifiable, Sendable {
     case subnet, kind, tag, location, category

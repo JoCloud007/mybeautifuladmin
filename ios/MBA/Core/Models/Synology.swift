@@ -131,13 +131,18 @@ struct SynoShare: Codable, Identifiable, Hashable, Sendable {
     var uuid: String?
     var volPath: String?
     var isUSBShare: Bool
+    /// DSM renvoie tantôt un booléen, tantôt l'objet de chiffrement lui-même :
+    /// seule la présence compte à l'écran.
+    var encryption: Bool
+    var enableRecycleBin: Bool
 
     var id: String { uuid ?? name }
 
     enum CodingKeys: String, CodingKey {
-        case name, desc, uuid
+        case name, desc, uuid, encryption
         case volPath = "vol_path"
         case isUSBShare = "is_usb_share"
+        case enableRecycleBin = "enable_recycle_bin"
     }
 
     init(from decoder: Decoder) throws {
@@ -147,6 +152,19 @@ struct SynoShare: Codable, Identifiable, Hashable, Sendable {
         uuid = try c.decodeIfPresent(String.self, forKey: .uuid)
         volPath = try c.decodeIfPresent(String.self, forKey: .volPath)
         isUSBShare = (try? c.decode(Bool.self, forKey: .isUSBShare)) ?? false
+        encryption = Self.flag(try? c.decodeIfPresent(JSONValue.self, forKey: .encryption))
+        enableRecycleBin = Self.flag(try? c.decodeIfPresent(JSONValue.self, forKey: .enableRecycleBin))
+    }
+
+    /// Un drapeau DSM : booléen, chaîne « yes », ou objet non vide.
+    private static func flag(_ value: JSONValue?) -> Bool {
+        guard let value else { return false }
+        if let boolean = value.boolValue { return boolean }
+        if let object = value.objectValue { return !object.isEmpty }
+        if let text = value.stringValue {
+            return ["yes", "true", "1", "on"].contains(text.lowercased())
+        }
+        return false
     }
 
     func matches(_ query: String) -> Bool {
@@ -389,4 +407,293 @@ struct SynoTaskPayload: Encodable, Sendable {
         case action
         case taskID = "task_id"
     }
+}
+
+// MARK: - Paquets
+
+/// Réponse de `GET /synology/{id}/packages` : ce qui est installé, ce que le
+/// catalogue propose en plus, et la raison quand DSM refuse de répondre.
+struct SynoPackagesResponse: Codable, Sendable {
+    var packages: [SynoPackage]
+    var updates: [SynoPackageUpdate]
+    /// Version d'API qui a fini par répondre — utile pour diagnostiquer un DSM
+    /// qui négocie mal ses propres API.
+    var api: String?
+    var reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case packages, updates, api, reason
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        packages = (try? c.decode([SynoPackage].self, forKey: .packages)) ?? []
+        updates = (try? c.decode([SynoPackageUpdate].self, forKey: .updates)) ?? []
+        api = try c.decodeIfPresent(String.self, forKey: .api)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+    }
+
+    /// Index des mises à jour par identifiant de paquet : une seule lecture
+    /// pour toutes les lignes de la liste.
+    var updatesByID: [String: SynoPackageUpdate] {
+        Dictionary(updates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+}
+
+struct SynoPackage: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var version: String?
+    var status: String?
+    var description: String?
+    var startable: Bool
+    var removable: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, version, status, description, startable, removable
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        name = (try? c.decode(String.self, forKey: .name)) ?? id
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        description = try c.decodeIfPresent(String.self, forKey: .description)
+        startable = (try? c.decode(Bool.self, forKey: .startable)) ?? true
+        removable = (try? c.decode(Bool.self, forKey: .removable)) ?? true
+    }
+
+    /// DSM emploie « running » ou « start » selon les versions pour un paquet
+    /// en cours d'exécution.
+    var isRunning: Bool {
+        let state = (status ?? "").lowercased()
+        return state == "running" || state == "start"
+    }
+
+    var statusLabel: String { status ?? (isRunning ? "running" : "stopped") }
+
+    func matches(_ query: String) -> Bool {
+        guard !query.isEmpty else { return true }
+        return [name, id, description]
+            .compactMap { $0?.lowercased() }
+            .contains { $0.contains(query) }
+    }
+}
+
+/// Une mise à jour proposée par le catalogue Synology pour un paquet installé.
+struct SynoPackageUpdate: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var version: String?
+    var installedVersion: String?
+    /// Mise à jour de sécurité : Synology la distingue du reste du catalogue.
+    var security: Bool
+    var changelog: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, version, security, changelog
+        case installedVersion = "installed_version"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        name = (try? c.decode(String.self, forKey: .name)) ?? id
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        installedVersion = try c.decodeIfPresent(String.self, forKey: .installedVersion)
+        security = (try? c.decode(Bool.self, forKey: .security)) ?? false
+        changelog = try c.decodeIfPresent(String.self, forKey: .changelog)
+    }
+
+    /// « 1.2.3 → 1.2.4 » — la version d'avant et celle qui attend.
+    var transition: String {
+        [installedVersion ?? "?", version ?? "?"].joined(separator: " → ")
+    }
+}
+
+/// Corps de `POST /synology/{id}/package`.
+struct SynoPackageActionPayload: Encodable, Sendable {
+    var packageID: String
+    var action: String
+
+    enum CodingKeys: String, CodingKey {
+        case action
+        case packageID = "package_id"
+    }
+}
+
+/// Corps de `POST /synology/{id}/package/upgrade`.
+struct SynoPackageUpgradePayload: Encodable, Sendable {
+    var packageID: String
+
+    enum CodingKeys: String, CodingKey {
+        case packageID = "package_id"
+    }
+}
+
+/// Corps de `POST /synology/{id}/packages/upgrade-all`.
+struct SynoUpgradeAllPayload: Encodable, Sendable {
+    var packageIDs: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case packageIDs = "package_ids"
+    }
+}
+
+/// Réponse de `POST /synology/{id}/packages/upgrade-all` : ce qui est parti et
+/// ce que DSM a refusé, paquet par paquet.
+struct SynoUpgradeAllResult: Decodable, Sendable {
+    var ok: Bool
+    var done: [String]
+    var errors: [Failure]
+    var detail: String?
+
+    struct Failure: Decodable, Hashable, Sendable {
+        var packageID: String
+        var error: String
+
+        enum CodingKeys: String, CodingKey {
+            case error
+            case packageID = "package_id"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            packageID = (try? c.decode(String.self, forKey: .packageID)) ?? "?"
+            error = (try? c.decode(String.self, forKey: .error)) ?? "échec"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok, done, errors, detail
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
+        done = (try? c.decode([String].self, forKey: .done)) ?? []
+        errors = (try? c.decode([Failure].self, forKey: .errors)) ?? []
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+    }
+
+    /// Le compte rendu affiché après l'opération, échecs compris.
+    var report: String {
+        if let detail, !detail.isEmpty { return detail }
+        var lines = ["\(Format.plural(done.count, "paquet")) mis à jour\(done.count > 1 ? "s" : "")."]
+        if done.isEmpty { lines = ["Aucun paquet mis à jour."] }
+        if !errors.isEmpty {
+            lines.append("Échecs :\n" + errors.map { "\($0.packageID) — \($0.error)" }
+                .prefix(5).joined(separator: "\n"))
+        }
+        return lines.joined(separator: "\n\n")
+    }
+}
+
+// MARK: - Mise à jour DSM
+
+/// Réponse de `GET /synology/{id}/dsm-update` : le système DSM lui-même.
+struct SynoDSMUpdate: Decodable, Hashable, Sendable {
+    var current: String?
+    var available: Bool
+    var version: String?
+    /// « reboot », « none », … : ce que l'installation exigera du NAS.
+    var reboot: String?
+    var type: String?
+    var download: Download?
+    var autoUpdate: Bool?
+    var canDownload: Bool
+    var canInstall: Bool
+    var reason: String?
+
+    struct Download: Decodable, Hashable, Sendable {
+        var status: String?
+        var percent: Double?
+        var finished: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case status, percent, finished
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            status = try c.decodeIfPresent(String.self, forKey: .status)
+            // La progression arrive tantôt en nombre, tantôt en chaîne selon
+            // la version de DSM.
+            if let number = try? c.decode(Double.self, forKey: .percent) {
+                percent = number
+            } else if let text = try? c.decode(String.self, forKey: .percent) {
+                percent = Double(text)
+            } else {
+                percent = nil
+            }
+            finished = (try? c.decode(Bool.self, forKey: .finished)) ?? false
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case current, available, version, reboot, type, download, reason
+        case autoUpdate = "auto_update"
+        case canDownload = "can_download"
+        case canInstall = "can_install"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        current = try c.decodeIfPresent(String.self, forKey: .current)
+        available = (try? c.decode(Bool.self, forKey: .available)) ?? false
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        reboot = try c.decodeIfPresent(String.self, forKey: .reboot)
+        type = try c.decodeIfPresent(String.self, forKey: .type)
+        download = (try? c.decode(Download.self, forKey: .download))
+        autoUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoUpdate)
+        canDownload = (try? c.decode(Bool.self, forKey: .canDownload)) ?? false
+        canInstall = (try? c.decode(Bool.self, forKey: .canInstall)) ?? false
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+    }
+
+    /// « critical », « security », « important »… traduit pour l'écran.
+    var typeLabel: String? {
+        guard let type, !type.isEmpty else { return nil }
+        return switch type.lowercased() {
+        case "security": "mise à jour de sécurité"
+        case "critical": "mise à jour critique"
+        case "important": "mise à jour importante"
+        case "normal", "latest": "mise à jour courante"
+        default: "mise à jour \(type)"
+        }
+    }
+
+    /// DSM annonce « none » quand aucun redémarrage n'est nécessaire.
+    var requiresReboot: Bool {
+        guard let reboot, !reboot.isEmpty else { return false }
+        return reboot.lowercased() != "none"
+    }
+
+    var isDownloaded: Bool { download?.finished ?? false }
+}
+
+/// Réponse de `POST /synology/{id}/dsm-update/{step}`.
+struct SynoDSMStepResult: Decodable, Sendable {
+    var ok: Bool
+    var step: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, step
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
+        step = try c.decodeIfPresent(String.self, forKey: .step)
+    }
+}
+
+/// Les deux étapes d'une mise à jour DSM, dans l'ordre où on les enchaîne.
+enum SynoDSMStep: String, CaseIterable, Identifiable, Sendable {
+    case download, install
+
+    var id: String { rawValue }
+
+    var label: String { self == .download ? "Télécharger" : "Installer" }
 }

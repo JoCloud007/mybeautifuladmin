@@ -8,6 +8,13 @@ import SwiftUI
 struct HostActionsMenu: View {
     let host: Host
     let runner: ActionRunner
+    /// Une action tourne déjà côté serveur : en lancer une seconde la ferait
+    /// échouer sur le verrou du collecteur.
+    var isBlocked: Bool = false
+    /// Fourni par l'écran qui sait ouvrir le formulaire d'édition.
+    var onEdit: (() -> Void)? = nil
+    /// Fourni par l'écran qui sait dépiler après la suppression.
+    var onDelete: (() -> Void)? = nil
     let onFinished: () async -> Void
 
     @Environment(SessionStore.self) private var session
@@ -46,10 +53,20 @@ struct HostActionsMenu: View {
                                  message: "La machine s'éteint. Il faudra la rallumer physiquement ou via son contrôleur.")
                 }
             }
+
+            if onEdit != nil || onDelete != nil {
+                Divider()
+            }
+            if let onEdit {
+                Button("Modifier la machine", systemImage: "square.and.pencil") { onEdit() }
+            }
+            if let onDelete {
+                Button("Supprimer la machine", systemImage: "trash", role: .destructive) { onDelete() }
+            }
         } label: {
             Label("Actions", systemImage: "ellipsis.circle")
         }
-        .disabled(runner.isRunning)
+        .disabled(runner.isRunning || isBlocked)
     }
 
     // MARK: - Actions

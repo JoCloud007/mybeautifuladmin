@@ -8,6 +8,9 @@ struct HostsView: View {
     @State private var search = ""
     @State private var kindFilter: HostKind?
     @State private var onlyProblems = false
+    @State private var showsCreate = false
+    @State private var editing: HostFormSubject?
+    @State private var runner = ActionRunner()
 
     var body: some View {
         ScrollView {
@@ -32,6 +35,18 @@ struct HostsView: View {
                                 HostCard(host: host)
                             }
                             .buttonStyle(.plain)
+                            // Pas de `swipeActions` ici : la liste vit dans une
+                            // `ScrollView`, où le glissement n'existe pas. Le
+                            // menu contextuel porte donc la modification et la
+                            // suppression, avec la même confirmation.
+                            .contextMenu {
+                                Button("Modifier", systemImage: "square.and.pencil") {
+                                    editing = HostFormSubject(host: host)
+                                }
+                                Button("Supprimer", systemImage: "trash", role: .destructive) {
+                                    confirmDelete(host)
+                                }
+                            }
                         }
                     }
                 } else if state.isFailed, let error = state.error {
@@ -53,7 +68,24 @@ struct HostsView: View {
             HostDetailView(hostID: hostID,
                            fallbackName: state.value?.first { $0.id == hostID }?.name ?? "Machine")
         }
-        .toolbar { ToolbarItem(placement: .topBarTrailing) { ConnectionIndicator() } }
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button("Ajouter", systemImage: "plus") { showsCreate = true }
+            }
+            ToolbarItem(placement: .topBarTrailing) { ConnectionIndicator() }
+        }
+        .sheet(isPresented: $showsCreate) {
+            HostFormView { _ in await load() }
+        }
+        .sheet(item: $editing) { subject in
+            HostFormView(subject: subject, onSaved: { _ in await load() })
+        }
+        .actionResult(runner)
+        .onChange(of: runner.outcome?.id) { _, outcome in
+            // Une suppression réussie laisse une liste périmée : on la relit.
+            guard outcome != nil, runner.outcome?.succeeded == true else { return }
+            Task { await load() }
+        }
     }
 
     // MARK: - Filtres
@@ -99,9 +131,26 @@ struct HostsView: View {
                     || host.address.lowercased().contains(query)
                     || host.tags.contains { $0.lowercased().contains(query) }
                     || (host.location?.lowercased().contains(query) ?? false)
+                    || (host.category?.lowercased().contains(query) ?? false)
             }
         }
         return hosts.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    // MARK: - Suppression
+
+    private func confirmDelete(_ host: Host) {
+        guard let client = session.client else { return }
+        runner.confirm(
+            "Supprimer « \(host.name) »",
+            message: "La machine disparaît du parc et tout son historique de métriques est effacé. "
+                + "Les alertes et les planifications qui la visaient tombent avec elle. "
+                + "Cette action est irréversible.",
+            confirmLabel: "Supprimer"
+        ) {
+            try await client.delete("/hosts/\(host.id)")
+            return "« \(host.name) » supprimée."
+        }
     }
 
     // MARK: - Chargement

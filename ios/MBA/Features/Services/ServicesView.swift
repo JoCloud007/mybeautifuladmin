@@ -1,13 +1,20 @@
-import Charts
 import SwiftUI
 
+/// Les sondes HTTP du parc : ce que MBA interroge, et ce qui répond.
+///
+/// L'écran permet tout le cycle de vie d'une sonde — création, modification,
+/// suppression — sans renvoyer vers la console web : c'est le seul endroit où
+/// l'on voit *et* où l'on règle ce qui est surveillé.
 struct ServicesView: View {
     @Environment(SessionStore.self) private var session
     @Environment(LiveStore.self) private var live
+    @Environment(\.openURL) private var openURL
 
     @State private var state: Loadable<[WebService]> = .idle
+    @State private var hosts: [Host] = []
     @State private var search = ""
     @State private var runner = ActionRunner()
+    @State private var target: EditorTarget?
 
     var body: some View {
         List {
@@ -23,27 +30,23 @@ struct ServicesView: View {
                 if visible.isEmpty {
                     Section {
                         EmptyState(
-                            title: services.isEmpty ? "Aucun service" : "Aucun résultat",
+                            title: services.isEmpty ? "Aucune sonde" : "Aucun résultat",
                             message: services.isEmpty
-                                ? "Ajoute une sonde HTTP depuis la console web pour surveiller la disponibilité d'un service."
+                                ? "Une sonde interroge une URL à intervalle régulier et prévient dès qu'elle ne répond plus. Ajoute la première : nom, adresse, code attendu."
                                 : "Aucun service ne correspond à « \(search) ».",
-                            symbol: "globe")
+                            symbol: "globe",
+                            actionTitle: services.isEmpty ? "Ajouter une sonde" : nil,
+                            action: services.isEmpty ? addAction : nil)
                             .listRowBackground(Color.clear)
                     }
                 } else {
                     ForEach(grouped(visible), id: \.key) { group in
-                        Section(group.key) {
+                        Section {
                             ForEach(group.services) { service in
-                                NavigationLink(value: service) {
-                                    ServiceRow(service: service, liveStatus: liveStatus(service))
-                                }
-                                .swipeActions(edge: .trailing) {
-                                    Button("Vérifier", systemImage: "arrow.clockwise") {
-                                        Task { await check(service) }
-                                    }
-                                    .tint(.accentColor)
-                                }
+                                row(service)
                             }
+                        } header: {
+                            groupHeader(group)
                         }
                     }
                 }
@@ -61,10 +64,110 @@ struct ServicesView: View {
         .searchable(text: $search, prompt: "Nom, adresse, groupe")
         .refreshable { await load() }
         .task { await load() }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Ajouter une sonde", systemImage: "plus") {
+                    target = EditorTarget(service: nil)
+                }
+            }
+        }
+        .sheet(item: $target) { target in
+            ServiceEditor(service: target.service, hosts: hosts) { draft in
+                guard let client = session.client else { return }
+                if let service = target.service {
+                    let _: JSONValue = try await client.patch("/services/\(service.id)",
+                                                              body: draft.payload)
+                } else {
+                    let _: JSONValue = try await client.post("/services", body: draft.payload)
+                }
+                await load()
+            }
+        }
         .navigationDestination(for: WebService.self) { service in
-            ServiceDetailView(service: service)
+            ServiceDetailView(service: service, onChanged: { await load() })
         }
         .actionResult(runner)
+    }
+
+    /// Ouvre l'éditeur sur une sonde vierge — depuis l'état vide comme depuis le
+    /// bouton « + » de la barre d'outils.
+    private var addAction: () -> Void {
+        { target = EditorTarget(service: nil) }
+    }
+
+    // MARK: - Lignes
+
+    /// Le lien « Ouvrir » ne peut pas vivre *dans* le `NavigationLink` : dans une
+    /// liste, la ligne entière appartient déjà à la navigation, et le bouton
+    /// n'aurait jamais le geste. Il est donc posé à côté.
+    private func row(_ service: WebService) -> some View {
+        HStack(spacing: 6) {
+            NavigationLink(value: service) {
+                ServiceRow(service: service, liveStatus: liveStatus(service))
+            }
+            Button {
+                if let url = URL(string: service.url) { openURL(url) }
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "arrow.up.right.square")
+                    Text("Ouvrir").font(.caption2)
+                }
+                .frame(minWidth: 40, minHeight: 32)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.tint)
+            .disabled(URL(string: service.url) == nil)
+            .accessibilityLabel("Ouvrir \(service.name) dans le navigateur")
+        }
+        .swipeActions(edge: .trailing) {
+            Button("Supprimer", systemImage: "trash", role: .destructive) {
+                confirmDelete(service)
+            }
+            Button("Modifier", systemImage: "pencil") {
+                target = EditorTarget(service: service)
+            }
+            .tint(Palette.warn)
+        }
+        .swipeActions(edge: .leading) {
+            Button("Vérifier", systemImage: "arrow.clockwise") {
+                Task { await check(service) }
+            }
+            .tint(.accentColor)
+        }
+        .contextMenu {
+            Button("Vérifier maintenant", systemImage: "arrow.clockwise") {
+                Task { await check(service) }
+            }
+            Button("Modifier", systemImage: "pencil") {
+                target = EditorTarget(service: service)
+            }
+            if let url = URL(string: service.url) {
+                Button("Ouvrir dans le navigateur", systemImage: "arrow.up.right.square") {
+                    openURL(url)
+                }
+            }
+            Divider()
+            Button("Supprimer", systemImage: "trash", role: .destructive) {
+                confirmDelete(service)
+            }
+        }
+    }
+
+    private func groupHeader(_ group: (key: String, services: [WebService])) -> some View {
+        let down = group.services.filter { (liveStatus($0) ?? $0.status) == "down" }.count
+        return HStack(spacing: 6) {
+            Text(group.key)
+            Spacer(minLength: 6)
+            // Le compteur par groupe : c'est lui qui dit si une famille de
+            // sondes est entière, sans avoir à compter les lignes.
+            Text(Format.integer(group.services.count))
+                .foregroundStyle(.tertiary)
+                .monospacedDigit()
+            if down > 0 {
+                Text("· \(down) en panne")
+                    .foregroundStyle(Palette.danger)
+            }
+        }
     }
 
     /// Le flux pousse `{"topic":"service", …}` à chaque contrôle : un service qui
@@ -118,18 +221,19 @@ struct ServicesView: View {
             }
     }
 
-    private func load() async {
+    // MARK: - Actions
+
+    private func confirmDelete(_ service: WebService) {
         guard let client = session.client else { return }
-        state.begin()
-        do {
-            let services: [WebService] = try await client.get("/services")
-            state = .loaded(services)
-        } catch let error as APIError {
-            if error.kind == .unauthorized { session.handleUnauthorized() }
-            if !error.isCancellation { state = .failed(error) }
-        } catch {
-            state = .failed(APIError.transport(error))
+        runner.confirm(
+            "Supprimer la sonde « \(service.name) » ?",
+            message: "\(service.url)\n\nL'historique de ses contrôles part avec elle. Les alertes déjà levées sur ce service ne seront plus évaluées.",
+            confirmLabel: "Supprimer"
+        ) {
+            try await client.delete("/services/\(service.id)")
+            return "Sonde supprimée."
         }
+        Task { await load() }
     }
 
     private func check(_ service: WebService) async {
@@ -144,6 +248,30 @@ struct ServicesView: View {
         }
         await load()
     }
+
+    private func load() async {
+        guard let client = session.client else { return }
+        state.begin()
+        do {
+            async let serviceList: [WebService] = client.get("/services")
+            async let hostList: [Host] = client.get("/hosts")
+            let (services, loadedHosts) = try await (serviceList, hostList)
+            hosts = loadedHosts
+            state = .loaded(services)
+        } catch let error as APIError {
+            if error.kind == .unauthorized { session.handleUnauthorized() }
+            if !error.isCancellation { state = .failed(error) }
+        } catch {
+            state = .failed(APIError.transport(error))
+        }
+    }
+}
+
+/// Ce que l'éditeur a en main : une sonde à modifier, ou rien pour une création.
+private struct EditorTarget: Identifiable {
+    var service: WebService?
+
+    var id: String { service.map { "service-\($0.id)" } ?? "nouvelle" }
 }
 
 struct ServiceRow: View {
@@ -194,13 +322,24 @@ struct ServiceRow: View {
 
 struct ServiceDetailView: View {
     let service: WebService
+    /// Prévient la liste qu'une sonde a été modifiée ou supprimée.
+    var onChanged: () async -> Void = {}
 
     @Environment(SessionStore.self) private var session
 
+    @State private var current: WebService
     @State private var history: ServiceHistory?
     @State private var range: ServiceRange = .day
     @State private var isLoading = false
     @State private var runner = ActionRunner()
+    @State private var target: EditorTarget?
+    @State private var hosts: [Host] = []
+
+    init(service: WebService, onChanged: @escaping () async -> Void = {}) {
+        self.service = service
+        self.onChanged = onChanged
+        _current = State(initialValue: service)
+    }
 
     var body: some View {
         ScrollView {
@@ -217,16 +356,35 @@ struct ServiceDetailView: View {
             .padding(.bottom, Metrics.sectionSpacing)
         }
         .background(Color(.systemGroupedBackground))
-        .navigationTitle(service.name)
+        .navigationTitle(current.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("Vérifier", systemImage: "arrow.clockwise") {
-                    Task { await check() }
+                Menu {
+                    Button("Vérifier maintenant", systemImage: "arrow.clockwise") {
+                        Task { await check() }
+                    }
+                    // La suppression reste dans la liste : ici, la confirmation
+                    // s'afficherait sur un écran déjà dépilé.
+                    Button("Modifier la sonde", systemImage: "pencil") {
+                        target = EditorTarget(service: current)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
             }
         }
         .task(id: range) { await loadHistory() }
+        .task { await loadHosts() }
+        .sheet(item: $target) { target in
+            ServiceEditor(service: target.service, hosts: hosts) { draft in
+                guard let client = session.client else { return }
+                let updated: WebService = try await client.patch("/services/\(current.id)",
+                                                                 body: draft.payload)
+                current = updated
+                await onChanged()
+            }
+        }
         .actionResult(runner)
     }
 
@@ -234,17 +392,17 @@ struct ServiceDetailView: View {
         SectionBox {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    StatusBadge(text: service.isUp ? "Disponible" : "En panne",
-                                color: Palette.serviceStatus(service.status),
-                                symbol: service.isUp ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                    StatusBadge(text: current.isUp ? "Disponible" : "En panne",
+                                color: Palette.serviceStatus(current.status),
+                                symbol: current.isUp ? "checkmark.circle.fill" : "xmark.octagon.fill")
                     Spacer()
-                    Text(Format.ago(service.lastChecked))
+                    Text(Format.ago(current.lastChecked))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
-                Link(destination: URL(string: service.url) ?? URL(string: "https://example.invalid")!) {
+                Link(destination: URL(string: current.url) ?? URL(string: "https://example.invalid")!) {
                     HStack(spacing: 4) {
-                        Text(service.url)
+                        Text(current.url)
                             .font(.footnote)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
@@ -254,9 +412,9 @@ struct ServiceDetailView: View {
                 }
                 HStack(spacing: 16) {
                     LabeledValue(label: "Latence",
-                                 value: Format.milliseconds(service.lastLatencyMilliseconds))
+                                 value: Format.milliseconds(current.lastLatencyMilliseconds))
                     LabeledValue(label: "24 h",
-                                 value: "\(Format.number(service.uptime24h, digits: 2)) %")
+                                 value: "\(Format.number(current.uptime24h, digits: 2)) %")
                 }
             }
         }
@@ -289,18 +447,18 @@ struct ServiceDetailView: View {
     }
 
     private var certificateSection: AnyView? {
-        guard let expires = service.sslExpiresAt else { return nil }
-        let days = service.certificateDaysRemaining ?? 0
+        guard let expires = current.sslExpiresAt else { return nil }
+        let days = current.certificateDaysRemaining ?? 0
         return AnyView(
             SectionBox("Certificat TLS", symbol: "lock.shield") {
                 VStack(spacing: 10) {
                     LabeledValue(label: "Expire le", value: Format.fullDate(expires))
                     LabeledValue(label: "Reste",
                                  value: days < 0 ? "expiré" : Format.plural(days, "jour"))
-                    if let issuer = service.sslIssuer {
+                    if let issuer = current.sslIssuer {
                         LabeledValue(label: "Émetteur", value: issuer)
                     }
-                    if service.certificateNeedsAttention {
+                    if current.certificateNeedsAttention {
                         Label(days < 0
                               ? "Le certificat est expiré."
                               : "Renouvellement à surveiller — un échec silencieux de Let's Encrypt se voit d'abord ici.",
@@ -314,19 +472,25 @@ struct ServiceDetailView: View {
     }
 
     private var configuration: some View {
-        SectionBox("Sonde", symbol: "slider.horizontal.3") {
+        SectionBox("Sonde", symbol: "slider.horizontal.3",
+                   accessory: AnyView(
+                    Button("Modifier") { target = EditorTarget(service: current) }
+                        .font(.caption.weight(.medium)))) {
             VStack(spacing: 10) {
-                LabeledValue(label: "Méthode", value: service.method)
-                LabeledValue(label: "Code attendu", value: String(service.expectStatus))
-                if let body = service.expectBody, !body.isEmpty {
+                if let group = current.groupName, !group.isEmpty {
+                    LabeledValue(label: "Groupe", value: group)
+                }
+                LabeledValue(label: "Méthode", value: current.method)
+                LabeledValue(label: "Code attendu", value: String(current.expectStatus))
+                if let body = current.expectBody, !body.isEmpty {
                     LabeledValue(label: "Contenu attendu", value: body, monospaced: true)
                 }
                 LabeledValue(label: "Intervalle",
-                             value: Format.duration(Double(service.intervalSeconds)))
-                if let host = service.hostName {
+                             value: Format.duration(Double(current.intervalSeconds)))
+                if let host = current.hostName {
                     LabeledValue(label: "Machine", value: host)
                 }
-                LabeledValue(label: "Sonde", value: service.enabled ? "Active" : "Suspendue")
+                LabeledValue(label: "Sonde", value: current.enabled ? "Active" : "Suspendue")
             }
         }
     }
@@ -362,22 +526,29 @@ struct ServiceDetailView: View {
         }
     }
 
+    // MARK: - Actions
+
     private func loadHistory() async {
         guard let client = session.client else { return }
         isLoading = true
         defer { isLoading = false }
         do {
-            history = try await client.get("/services/\(service.id)/history",
+            history = try await client.get("/services/\(current.id)/history",
                                            query: ["range": range.rawValue])
         } catch {
             history = nil
         }
     }
 
+    private func loadHosts() async {
+        guard let client = session.client else { return }
+        hosts = (try? await client.get("/hosts")) ?? []
+    }
+
     private func check() async {
         guard let client = session.client else { return }
         await runner.run("Contrôle immédiat") {
-            let response = try await client.perform("/services/\(service.id)/check")
+            let response = try await client.perform("/services/\(current.id)/check")
             let status = response["status"]?.stringValue ?? "?"
             let latency = response["last_latency_ms"]?.doubleValue
             return status == "up"
@@ -385,5 +556,6 @@ struct ServiceDetailView: View {
                 : "Indisponible (\(status))."
         }
         await loadHistory()
+        await onChanged()
     }
 }

@@ -4,7 +4,9 @@ import SwiftUI
 /// (`GET /dashboards/default`), pas une page figée.
 ///
 /// Cinq types de tuiles sont rendus : statistiques (sur `GET /overview`, plus
-/// le score de `GET /monitoring/health` pour la tuile « Santé »), hôte
+/// le score de `GET /monitoring/health` pour la tuile « Santé » — les modèles
+/// `HealthOverview`/`HealthSummary` vivent dans Core/Models/MonitoringHealth.swift
+/// et sont partagés avec l'écran Monitoring), hôte
 /// individuel (`HostCard`), groupe d'hôtes (tri actuel : hors ligne, dégradé,
 /// puis nom), journal d'activité (alertes acquittables + évènements) et capteur
 /// Home Assistant (temps réel via `LiveStore`, repli sur `GET /home`,
@@ -23,6 +25,7 @@ struct DashboardView: View {
     @State private var actionError: APIError?
     @State private var selectedHost: Host?
     @State private var isEditingLayout = false
+    @State private var showsAddHost = false
 
     /// Le layout tel qu'affiché : la tuile « Santé » en plus si elle manque.
     private var tiles: [Tile] { DashboardLayout.withHealthTile(layout) }
@@ -35,6 +38,7 @@ struct DashboardView: View {
                 }
                 if let overview = overviewState.value {
                     tileGrid(overview)
+                    shortcuts
                 } else if overviewState.isFailed, let error = overviewState.error {
                     ErrorState(error: error) { Task { await load() } }
                         .frame(maxWidth: .infinity, minHeight: 320)
@@ -71,6 +75,9 @@ struct DashboardView: View {
         .sheet(isPresented: $isEditingLayout) {
             DashboardEditView(layout: $layout)
         }
+        .sheet(isPresented: $showsAddHost) {
+            HostFormView { _ in await load() }
+        }
         .navigationDestination(item: $selectedHost) { host in
             HostDetailView(hostID: host.id, fallbackName: host.name)
         }
@@ -106,6 +113,44 @@ struct DashboardView: View {
                 Color.clear.frame(maxWidth: .infinity)
             }
         }
+    }
+
+    // MARK: - Raccourcis
+
+    /// Deux gestes d'entrée de parc, sous les tuiles : lancer une découverte
+    /// réseau ou déclarer une machine. Ils s'ajoutent au tableau de bord — rien
+    /// n'est retiré, ni la tuile « Santé » ni les tuiles personnalisées.
+    private var shortcuts: some View {
+        SectionBox("Raccourcis", symbol: "bolt.horizontal") {
+            HStack(spacing: 10) {
+                NavigationLink(value: Destination.discovery) {
+                    shortcutLabel("Scanner", symbol: "dot.radiowaves.left.and.right")
+                }
+                .buttonStyle(.plain)
+                Button {
+                    showsAddHost = true
+                } label: {
+                    shortcutLabel("Ajouter un hôte", symbol: "plus.circle")
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func shortcutLabel(_ title: String, symbol: String) -> some View {
+        VStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.title3)
+                .foregroundStyle(.tint)
+            Text(title)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, minHeight: Metrics.touchTarget)
+        .padding(.vertical, 8)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+        .contentShape(RoundedRectangle(cornerRadius: 12))
     }
 
     /// Regroupe les tuiles en rangées : les largeurs 1 vont par deux, les
@@ -466,44 +511,6 @@ enum DashboardDefaults {
         case .unknown:
             return "questionmark.square"
         }
-    }
-}
-
-// MARK: - Santé du parc
-
-/// Résumé de `GET /monitoring/health` — seul `summary` intéresse la tuile
-/// « Santé » : score moyen du parc et constats critiques actifs.
-private struct HealthSummary: Decodable, Sendable {
-    var avgScore: Double?
-    var critical: Int
-
-    enum CodingKeys: String, CodingKey {
-        case critical
-        case avgScore = "avg_score"
-    }
-
-    init(avgScore: Double? = nil, critical: Int = 0) {
-        self.avgScore = avgScore
-        self.critical = critical
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        avgScore = try? c.decode(Double.self, forKey: .avgScore)
-        critical = (try? c.decode(Int.self, forKey: .critical)) ?? 0
-    }
-}
-
-private struct HealthOverview: Decodable, Sendable {
-    var summary: HealthSummary
-
-    enum CodingKeys: String, CodingKey {
-        case summary
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        summary = (try? c.decode(HealthSummary.self, forKey: .summary)) ?? HealthSummary()
     }
 }
 

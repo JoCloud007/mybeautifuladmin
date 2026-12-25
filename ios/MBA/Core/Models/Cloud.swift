@@ -146,9 +146,12 @@ struct CloudResource: Decodable, Identifiable, Hashable, Sendable {
     var trend: CloudTrend
     /// Jours restants avant d'atteindre le seuil, au rythme observé.
     var daysToQuota: Double?
+    /// Ce que le fournisseur dit de la ressource : flavor et vCPU d'une
+    /// instance, type et rattachement d'un volume. Libre, comme tout `meta`.
+    var meta: [String: JSONValue]
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, name, region, status, objects, notes, trend, provider
+        case id, kind, name, region, status, objects, notes, trend, provider, meta
         case accountID = "account_id"
         case accountName = "account_name"
         case extID = "ext_id"
@@ -186,6 +189,39 @@ struct CloudResource: Decodable, Identifiable, Hashable, Sendable {
         lastSeen = try c.decodeIfPresent(Date.self, forKey: .lastSeen)
         trend = (try? c.decode(CloudTrend.self, forKey: .trend)) ?? CloudTrend()
         daysToQuota = try? c.decodeIfPresent(Double.self, forKey: .daysToQuota)
+        meta = (try? c.decode([String: JSONValue].self, forKey: .meta)) ?? [:]
+    }
+
+    // MARK: - Ce que le fournisseur dit de la ressource
+
+    var flavor: String? { meta.string("flavor") }
+    var image: String? { meta.string("image") }
+    var vcpus: Int? { meta.int("vcpus") }
+    var ramMB: Double? { meta.double("ram_mb") }
+    var diskGB: Double? { meta.double("disk_gb") }
+    var volumeType: String? { meta.string("type") }
+    /// Adresses d'une instance, ou volumes rattachés à un volume — le
+    /// fournisseur les range dans le même genre de tableau.
+    var attachedTo: [String] { (meta["attached_to"]?.arrayValue ?? []).compactMap(\.stringValue) }
+    var addresses: [String] { (meta["addresses"]?.arrayValue ?? []).compactMap(\.stringValue) }
+
+    /// « flavor · 4 vCPU · 8 Go » pour une instance, « type · attaché » pour un
+    /// volume : la ligne qui manque à la fiche d'une ressource.
+    var hardwareSummary: String? {
+        switch kind {
+        case "instance":
+            let parts: [String?] = [flavor,
+                                    vcpus.map { "\($0) vCPU" },
+                                    ramMB.map { Format.bytes($0 * 1024 * 1024) }]
+            let text = parts.compactMap { $0 }.joined(separator: " · ")
+            return text.isEmpty ? nil : text
+        case "volume":
+            let parts: [String?] = [volumeType, attachedTo.isEmpty ? "libre" : "attaché"]
+            let text = parts.compactMap { $0 }.joined(separator: " · ")
+            return text.isEmpty ? nil : text
+        default:
+            return nil
+        }
     }
 
     var isBucket: Bool { CloudResource.bucketKinds.contains(kind) }
@@ -331,14 +367,145 @@ struct CloudResourcePatch: Encodable, Sendable {
     }
 }
 
+/// Corps de `POST /cloud/accounts`.
+struct CloudAccountBody: Encodable, Sendable {
+    var name: String
+    var provider: String
+    var endpoint: String
+    var projectID: String?
+    var credentialID: Int?
+    var syncMinutes: Int
+    var enabled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name, provider, endpoint, enabled
+        case projectID = "project_id"
+        case credentialID = "credential_id"
+        case syncMinutes = "sync_minutes"
+    }
+}
+
 /// Corps de `PATCH /cloud/accounts/{id}`.
 struct CloudAccountPatch: Encodable, Sendable {
+    var name: String?
+    var endpoint: String?
+    var projectID: String?
+    var credentialID: Int?
     var enabled: Bool?
     var syncMinutes: Int?
 
     enum CodingKeys: String, CodingKey {
-        case enabled
+        case name, endpoint, enabled
+        case projectID = "project_id"
+        case credentialID = "credential_id"
         case syncMinutes = "sync_minutes"
+    }
+}
+
+/// Réponse de `POST /cloud/probe` : ce que le jeu de clés ouvre réellement.
+struct CloudProbeResult: Decodable, Sendable {
+    var identity: Identity
+    var projects: [Project]
+
+    struct Identity: Decodable, Hashable, Sendable {
+        var nichandle: String?
+        var email: String?
+        var country: String?
+
+        enum CodingKeys: String, CodingKey {
+            case nichandle, email, country
+        }
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            nichandle = try c.decodeIfPresent(String.self, forKey: .nichandle)
+            email = try c.decodeIfPresent(String.self, forKey: .email)
+            country = try c.decodeIfPresent(String.self, forKey: .country)
+        }
+    }
+
+    /// Un projet Public Cloud : c'est lui qu'un compte doit désigner pour
+    /// pouvoir se synchroniser. Le serveur l'appelle `id` ; `project_id` reste
+    /// accepté pour les réponses qui suivent le vocabulaire OVH.
+    struct Project: Decodable, Identifiable, Hashable, Sendable {
+        var projectID: String
+        var name: String?
+        var status: String?
+        var plan: String?
+
+        var id: String { projectID }
+
+        enum CodingKeys: String, CodingKey {
+            case id, name, status, plan
+            case projectID = "project_id"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            projectID = (try? c.decode(String.self, forKey: .projectID))
+                ?? (try? c.decode(String.self, forKey: .id))
+                ?? UUID().uuidString
+            name = try c.decodeIfPresent(String.self, forKey: .name)
+            status = try c.decodeIfPresent(String.self, forKey: .status)
+            plan = try c.decodeIfPresent(String.self, forKey: .plan)
+        }
+
+        var label: String {
+            let title = name?.isEmpty == false ? name! : projectID
+            guard let status, !status.isEmpty else { return title }
+            return "\(title) (\(status))"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case identity, projects
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Un objet absent ou mal formé ne doit pas faire tomber la sonde : ce
+        // qu'elle rapporte reste utile même sans l'identité OVH.
+        identity = (try? c.decode(Identity.self, forKey: .identity)) ?? Identity()
+        projects = (try? c.decode([Project].self, forKey: .projects)) ?? []
+    }
+
+    /// Le compte rendu de la sonde : qui répond, et ce que les clés ouvrent.
+    var report: String {
+        let who = [identity.nichandle, identity.email]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+        var lines: [String] = []
+        if !who.isEmpty { lines.append("Compte OVH : \(who)") }
+        lines.append(projects.isEmpty
+                     ? "Aucun projet Public Cloud accessible avec ces clés."
+                     : "\(Format.plural(projects.count, "projet")) accessible\(projects.count > 1 ? "s" : "") : "
+                        + projects.map(\.label).joined(separator: ", "))
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// Réponse de `POST /cloud/link-pbs` : les buckets reconnus comme dépôts PBS.
+struct CloudLinkPBSResult: Decodable, Sendable {
+    var linked: Int
+    var buckets: [String: JSONValue]
+
+    enum CodingKeys: String, CodingKey {
+        case linked, buckets
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        linked = (try? c.decode(Int.self, forKey: .linked)) ?? 0
+        buckets = (try? c.decode([String: JSONValue].self, forKey: .buckets)) ?? [:]
+    }
+
+    var report: String {
+        linked == 0
+            ? "Aucun bucket ne correspond à un datastore PBS : rien n'a changé."
+            : "\(Format.plural(linked, "bucket")) relié\(linked > 1 ? "s" : "") à un datastore PBS."
     }
 }
 

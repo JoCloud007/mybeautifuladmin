@@ -7,16 +7,7 @@ struct TerminalView: View {
     @State private var state: Loadable<TerminalSessionsResponse> = .idle
     @State private var hosts: [Host] = []
     @State private var runner = ActionRunner()
-    @State private var target: TerminalTarget?
-
-    /// Destination d'ouverture, qu'il s'agisse d'une reprise ou d'un nouveau shell.
-    private struct TerminalTarget: Hashable, Identifiable {
-        let hostID: Int
-        let hostName: String
-        var container: String?
-        var resuming: TerminalSession?
-        var id: String { "\(hostID)-\(container ?? "")-\(resuming?.id ?? "new")" }
-    }
+    @State private var target: TerminalLaunch?
 
     /// Seuls les hôtes Linux et Docker acceptent un shell : sur un DSM ou un BMC,
     /// l'API refuserait la session.
@@ -31,7 +22,7 @@ struct TerminalView: View {
                 Section {
                     ForEach(response.sessions) { item in
                         Button {
-                            target = TerminalTarget(hostID: item.hostID,
+                            target = TerminalLaunch(hostID: item.hostID,
                                                     hostName: item.hostName ?? item.label,
                                                     container: item.container,
                                                     resuming: item)
@@ -59,7 +50,7 @@ struct TerminalView: View {
                 } else {
                     ForEach(connectableHosts) { host in
                         Button {
-                            target = TerminalTarget(hostID: host.id, hostName: host.name)
+                            target = TerminalLaunch(hostID: host.id, hostName: host.name)
                         } label: {
                             HStack {
                                 HostRow(host: host)
@@ -91,13 +82,14 @@ struct TerminalView: View {
             #if DEBUG
             if let hostID = DebugLaunch.terminalHostID,
                let host = hosts.first(where: { $0.id == hostID }) {
-                target = TerminalTarget(hostID: host.id, hostName: host.name)
+                target = TerminalLaunch(hostID: host.id, hostName: host.name)
             }
             #endif
         }
-        .navigationDestination(item: $target) { target in
-            TerminalScreen(hostID: target.hostID, hostName: target.hostName,
-                           container: target.container, resuming: target.resuming)
+        // L'espace de travail gère plusieurs onglets : il rattache les sessions
+        // encore vivantes côté serveur, puis ouvre celle qui a été demandée.
+        .navigationDestination(item: $target) { launch in
+            TerminalWorkspaceView(launch: launch)
         }
         .actionResult(runner)
     }

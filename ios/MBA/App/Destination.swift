@@ -9,7 +9,7 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
     case monitoring, network, services, inventory, checks
     case security, protection, ups
     case proxmox, synology, ipmi, home, cloud, unifi
-    case terminal, updates, scheduler, remediation, discovery
+    case seedbox, terminal, updates, scheduler, remediation, discovery
     case ai, agents, prompt, mcp
     case events, settings
 
@@ -35,6 +35,7 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
         case .home: "Domotique"
         case .cloud: "Cloud public"
         case .unifi: "UniFi"
+        case .seedbox: "Seedbox"
         case .terminal: "Terminal"
         case .updates: "Mises à jour"
         case .scheduler: "Planificateur"
@@ -69,6 +70,7 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
         case .home: "house"
         case .cloud: "cloud"
         case .unifi: "wifi.router"
+        case .seedbox: "tray.and.arrow.down"
         case .terminal: "terminal"
         case .updates: "arrow.down.circle"
         case .scheduler: "calendar.badge.clock"
@@ -91,7 +93,7 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
         ("Supervision", [.monitoring, .network, .services, .inventory, .checks]),
         ("Sûreté", [.security, .protection, .ups]),
         ("Plateformes", [.proxmox, .synology, .ipmi, .home, .cloud, .unifi]),
-        ("Opérations", [.terminal, .updates, .scheduler, .remediation, .discovery]),
+        ("Opérations", [.seedbox, .terminal, .updates, .scheduler, .remediation, .discovery]),
         ("Intelligence", [.ai, .agents, .prompt, .mcp]),
         ("Système", [.events, .settings]),
     ]

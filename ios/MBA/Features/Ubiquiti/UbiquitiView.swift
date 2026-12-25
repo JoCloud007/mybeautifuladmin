@@ -31,6 +31,7 @@ struct UbiquitiView: View {
     @State private var restartError: String?
     @State private var restartCount = 0
     @State private var isRestarting = false
+    @State private var isAddingKey = false
 
     /// Les panneaux d'anomalies se lisent en bloc : au-delà, la liste devient
     /// un défilement sans fin — même limite que la console web.
@@ -56,8 +57,10 @@ struct UbiquitiView: View {
                     if list.isEmpty {
                         EmptyState(
                             title: "Aucun contrôleur UniFi",
-                            message: "Ajoutez un Cloud Gateway ou un Dream Machine depuis la console web (clé API UniFi) pour superviser vos équipements.",
-                            symbol: "wifi.router")
+                            message: "Un Cloud Gateway, un Dream Machine ou une console auto-hébergée se rattache avec sa clé d'API : le serveur tente une découverte immédiate, puis adopte le contrôleur trouvé.",
+                            symbol: "wifi.router",
+                            actionTitle: "Créer une clé d'API UniFi",
+                            action: { isAddingKey = true })
                         .frame(maxWidth: .infinity, minHeight: 240)
                     } else {
                         if let refreshError {
@@ -78,6 +81,14 @@ struct UbiquitiView: View {
         .refreshable { await load() }
         .task { await load() }
         .onChange(of: selectedID) { Task { await loadContent() } }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Clé d'API UniFi", systemImage: "plus") { isAddingKey = true }
+            }
+        }
+        .sheet(isPresented: $isAddingKey) {
+            UnifiKeyView { await load() }
+        }
         .confirmationDialog(
             "Redémarrer l'équipement ?",
             isPresented: Binding(get: { restartTarget != nil },

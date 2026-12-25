@@ -23,7 +23,7 @@ struct SecurityView: View {
             }
 
             if let overview = state.value {
-                summarySection(overview.summary)
+                summarySection(overview)
 
                 switch tab {
                 case .findings: findingsTab(overview)
@@ -66,8 +66,9 @@ struct SecurityView: View {
 
     // MARK: - Synthèse
 
-    private func summarySection(_ summary: SecurityOverview.Summary) -> some View {
-        Section {
+    private func summarySection(_ overview: SecurityOverview) -> some View {
+        let summary = overview.summary
+        return Section {
             VStack(spacing: Metrics.spacing) {
                 HStack(spacing: 14) {
                     ScoreRing(score: summary.score, size: 62, label: "Score de sécurité")
@@ -107,7 +108,11 @@ struct SecurityView: View {
                 // section séparée, l'espacement des listes groupées repoussait
                 // le contenu sous la ligne de flottaison.
                 Picker("Vue", selection: $tab) {
-                    ForEach(SecurityTab.allCases) { Text($0.label).tag($0) }
+                    ForEach(SecurityTab.allCases) { tab in
+                        // Chaque onglet porte son compteur : on sait combien de
+                        // constats attendent avant d'ouvrir l'onglet.
+                        Text(tab.label(count: count(for: tab, in: overview))).tag(tab)
+                    }
                 }
                 .pickerStyle(.segmented)
             }
@@ -120,6 +125,17 @@ struct SecurityView: View {
         if score >= 85 { return "\(score)/100 · bon" }
         if score >= 60 { return "\(score)/100 · à surveiller" }
         return "\(score)/100 · à traiter"
+    }
+
+    /// Le compteur d'un onglet. Les ignorés et les résolus viennent de leurs
+    /// propres requêtes : ils restent à zéro tant qu'on ne les a pas ouverts.
+    private func count(for tab: SecurityTab, in overview: SecurityOverview) -> Int {
+        switch tab {
+        case .findings: overview.summary.total
+        case .hosts: overview.byHost.count
+        case .muted: muted.count
+        case .resolved: resolved.count
+        }
     }
 
     // MARK: - Constats
@@ -398,6 +414,12 @@ enum SecurityTab: String, CaseIterable, Identifiable {
         case .muted: "Ignorés"
         case .resolved: "Résolus"
         }
+    }
+
+    /// Libellé compté : « Constats 12 ». Le compteur reste lisible même sur un
+    /// segment étroit, donc sans espace insécable ni séparateur décoratif.
+    func label(count: Int) -> String {
+        "\(label) \(count)"
     }
 }
 

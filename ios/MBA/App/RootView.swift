@@ -84,6 +84,7 @@ private struct PhoneTabs: View {
                 Tab(destination.title, systemImage: destination.symbol, value: destination) {
                     NavigationStack {
                         DestinationView(destination: destination)
+                            .commandPalette()
                     }
                 }
             }
@@ -132,6 +133,7 @@ private struct MoreView: View {
                 }
             }
             .navigationTitle("Plus")
+            .commandPalette()
             .navigationDestination(for: Destination.self) { destination in
                 DestinationView(destination: destination)
             }
@@ -186,6 +188,7 @@ private struct PadSidebar: View {
         } detail: {
             NavigationStack {
                 DestinationView(destination: selection ?? .dashboard)
+                    .commandPalette()
             }
         }
     }
@@ -216,6 +219,7 @@ struct DestinationView: View {
         case .checks: ChecksView()
         case .ups: UPSView()
         case .unifi: UbiquitiView()
+        case .seedbox: SeedboxView()
         case .terminal: TerminalView()
         case .ipmi: IPMIView()
         case .home: HomeAutomationView()

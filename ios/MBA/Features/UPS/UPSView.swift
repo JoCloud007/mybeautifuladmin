@@ -80,6 +80,18 @@ struct UPSView: View {
                          label: "Utilisation moyenne", symbol: "speedometer",
                          tint: Palette.severity(summary.loadAvg))
             }
+
+            // Sous-compteur des serveurs NUT muets : une synthèse qui n'affiche
+            // que les machines en ligne laisse croire que le parc est complet.
+            HStack(spacing: 6) {
+                StatusBadge(text: "\(Format.integer(summary.hostsOffline)) hors ligne",
+                            color: summary.hostsOffline > 0 ? Palette.danger : Palette.idle,
+                            symbol: summary.hostsOffline > 0 ? "wifi.slash" : "checkmark.circle")
+                if summary.hostsTotal > 0 {
+                    TagChip(text: Format.plural(summary.hostsTotal, "serveur NUT"))
+                }
+                Spacer(minLength: 0)
+            }
         }
     }
 
@@ -147,17 +159,22 @@ struct UPSView: View {
         }
     }
 
-    /// Badge de fraîcheur des mesures : `collect.fresh` et `sample_age_s`.
+    /// Badge de fraîcheur des mesures : `collect.fresh`, l'âge de la dernière
+    /// mesure (`sample_age_s`) et le cycle de collecte (`poll_interval`) — un
+    /// relevé de 40 s est frais si le cycle est de 60 s, et en retard s'il est
+    /// de 15 s.
     private func freshnessBadge(_ collect: UPSCollectState) -> StatusBadge {
+        let interval = "\(Format.number(collect.pollInterval, digits: 0)) s"
         guard let age = collect.sampleAgeS else {
-            return StatusBadge(text: "Mesure inconnue", color: Palette.idle,
-                               symbol: "questionmark.circle")
+            return StatusBadge(text: "Mesure inconnue · cycle \(interval)",
+                               color: Palette.idle, symbol: "questionmark.circle")
         }
-        let formatted = "\(Format.number(age, digits: 0)) s"
+        // Âge du dernier échantillon rapporté au cycle de collecte : c'est le
+        // seul moyen de dire si « 40 s » est normal ou en retard.
+        let text = "il y a \(Format.number(age, digits: 0)) s / cycle \(interval)"
         return collect.fresh
-            ? StatusBadge(text: "Mesure fraîche (\(formatted))", color: Palette.ok,
-                          symbol: "checkmark.circle")
-            : StatusBadge(text: "Mesure ancienne (\(formatted))", color: Palette.warn,
+            ? StatusBadge(text: text, color: Palette.ok, symbol: "checkmark.circle")
+            : StatusBadge(text: text, color: Palette.warn,
                           symbol: "clock.badge.exclamationmark")
     }
 
@@ -306,7 +323,26 @@ struct UPSDeviceCard: View {
             LabeledValue(label: "Puissance", value: Format.watts(power), symbol: "bolt.fill")
             LabeledValue(label: "Température", value: Format.temperature(temperature),
                          symbol: "thermometer.medium")
+            // Les deux seuils que NUT publie avec l'appareil : à partir de quel
+            // niveau de charge la batterie est dite basse, et quelle autonomie
+            // reste considérée comme minimale (`battery.charge.low`,
+            // `battery.runtime.low`).
+            LabeledValue(label: "Seuil batterie basse", value: threshold, symbol: "battery.25")
+            LabeledValue(label: "Autonomie minimale", value: minimumRuntime, symbol: "timer")
         }
+    }
+
+    /// `battery.charge.low`, en pourcentage.
+    private var threshold: String? {
+        guard let chargeLow = device.chargeLow, chargeLow.isFinite else { return nil }
+        return "\(Format.number(chargeLow, digits: 0)) %"
+    }
+
+    /// `battery.runtime.low`, en durée lisible.
+    private var minimumRuntime: String? {
+        guard let runtimeLow = device.runtimeLow, runtimeLow.isFinite, runtimeLow > 0
+        else { return nil }
+        return Format.duration(runtimeLow)
     }
 
     private func volts(_ value: Double?) -> String? {

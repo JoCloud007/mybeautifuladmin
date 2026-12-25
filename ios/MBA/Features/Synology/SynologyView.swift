@@ -123,12 +123,17 @@ struct SynologyDetailView: View {
     let host: SynologyHost
 
     @Environment(SessionStore.self) private var session
+    @Environment(LiveStore.self) private var live
 
     @State private var tab: SynoTab = .storage
     @State private var shares: Loadable<[SynoShare]> = .idle
     @State private var services: Loadable<SynoServicesResponse> = .idle
     @State private var tasks: Loadable<SynoTasksResponse> = .idle
     @State private var access: Loadable<SynoAccess> = .idle
+    @State private var packages: Loadable<SynoPackagesResponse> = .idle
+    @State private var dsm: Loadable<SynoDSMUpdate> = .idle
+    @State private var onlyRunning = false
+    @AppStorage("mba.synoPkgView") private var packageView = "list"
     @State private var search = ""
     @State private var runner = ActionRunner()
 
@@ -138,6 +143,7 @@ struct SynologyDetailView: View {
 
             switch tab {
             case .storage: storageTab
+            case .packages: packagesTab
             case .shares: sharesTab
             case .system: systemTab
             case .access: accessTab
@@ -149,12 +155,27 @@ struct SynologyDetailView: View {
         .searchable(text: $search, prompt: searchPrompt)
         .refreshable { await loadTab(force: true) }
         .task(id: tab) { await loadTab() }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("Redémarrer le NAS", systemImage: "arrow.clockwise") {
+                        confirmPower("reboot")
+                    }
+                    Button("Éteindre le NAS", systemImage: "power", role: .destructive) {
+                        confirmPower("shutdown")
+                    }
+                } label: {
+                    Label("Alimentation", systemImage: "power")
+                }
+            }
+        }
         .actionResult(runner)
     }
 
     private var searchPrompt: String {
         switch tab {
         case .shares: "Nom de partage"
+        case .packages: "Paquet, identifiant"
         case .system: "Tâche, service"
         case .access: "Compte, adresse"
         case .storage: "Disque"
@@ -181,6 +202,8 @@ struct SynologyDetailView: View {
                              symbol: "clock")
                 }
 
+                liveCharts
+
                 Picker("Vue", selection: $tab) {
                     ForEach(SynoTab.allCases) { Text($0.label).tag($0) }
                 }
@@ -189,6 +212,30 @@ struct SynologyDetailView: View {
             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
         }
         .listRowBackground(Color.clear)
+    }
+
+    /// Les deux courbes qui comptent sur un NAS : ce que le processeur et la
+    /// mémoire encaissent, et le débit réseau — c'est lui qui sature avant le
+    /// disque quand on sauvegarde dessus.
+    @ViewBuilder
+    private var liveCharts: some View {
+        let _ = live.tick
+        let cpu = live.series("cpu.usage", for: host.id)?.points ?? []
+        let memory = live.series("mem.percent", for: host.id)?.points ?? []
+        let received = live.series("net.rx", for: host.id)?.points ?? []
+        let sent = live.series("net.tx", for: host.id)?.points ?? []
+
+        if cpu.count > 1 || memory.count > 1 {
+            MetricChart(title: "Processeur et mémoire", unit: "%",
+                        formatter: { Format.number($0, digits: 0) + " %" },
+                        series: [("Processeur", cpu, Palette.ok),
+                                 ("Mémoire", memory, Color.accentColor)])
+        }
+        if received.count > 1 || sent.count > 1 {
+            MetricChart(title: "Réseau", formatter: { Format.bitrate($0) },
+                        series: [("Reçu", received, Palette.ok),
+                                 ("Émis", sent, Palette.warn)])
+        }
     }
 
     // MARK: - Stockage
@@ -247,6 +294,168 @@ struct SynologyDetailView: View {
         }
     }
 
+    // MARK: - Paquets
+
+    @ViewBuilder
+    private var packagesTab: some View {
+        LoadableSection(state: packages, retry: { await loadPackages(force: true) }) { response in
+            if let reason = response.reason {
+                // DSM refuse parfois la liste sans lever d'erreur HTTP : la
+                // raison dit quoi corriger (compte administrateur, API absente).
+                Section {
+                    EmptyState(title: "Paquets indisponibles", message: reason,
+                               symbol: "shippingbox")
+                        .listRowBackground(Color.clear)
+                }
+            } else if response.packages.isEmpty {
+                Section {
+                    EmptyState(title: "Aucun paquet installé",
+                               message: "Le Centre de paquets de ce NAS ne remonte rien.",
+                               symbol: "shippingbox")
+                        .listRowBackground(Color.clear)
+                }
+            } else {
+                packagesControls(response)
+                packagesList(response)
+            }
+        }
+    }
+
+    private func packagesControls(_ response: SynoPackagesResponse) -> some View {
+        let visible = visiblePackages(response)
+        return Section {
+            VStack(alignment: .leading, spacing: 10) {
+                if !response.updates.isEmpty {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .foregroundStyle(.tint)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(Format.plural(response.updates.count, "mise à jour")) proposée\(response.updates.count > 1 ? "s" : "") par le catalogue Synology")
+                                .font(.footnote.weight(.medium))
+                            Text(response.updates.map(\.name).joined(separator: ", "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 6)
+                        Button("Tout mettre à jour") { confirmUpgradeAll(response) }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+                    Divider()
+                }
+
+                Toggle("Démarrés seulement", isOn: $onlyRunning)
+                    .font(.footnote)
+
+                HStack(spacing: 10) {
+                    Text("\(visible.count)/\(response.packages.count) paquet(s)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Spacer(minLength: 6)
+                    Picker("Présentation", selection: $packageView) {
+                        Label("Liste", systemImage: "list.bullet").tag("list")
+                        Label("Cartes", systemImage: "square.grid.2x2").tag("cards")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 120)
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 6, trailing: 16))
+        }
+        .listRowBackground(Color.clear)
+    }
+
+    @ViewBuilder
+    private func packagesList(_ response: SynoPackagesResponse) -> some View {
+        let visible = visiblePackages(response)
+        let updates = response.updatesByID
+
+        if visible.isEmpty {
+            Section {
+                EmptyState(title: "Aucun paquet ne correspond",
+                           message: onlyRunning
+                               ? "Aucun paquet démarré ne correspond à « \(search) »."
+                               : "Aucun paquet ne correspond à « \(search) ».",
+                           symbol: "shippingbox")
+                    .listRowBackground(Color.clear)
+            }
+        } else if packageView == "cards" {
+            Section("Paquets · \(visible.count)") {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
+                                    GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    ForEach(visible) { item in
+                        PackageCard(item: item,
+                                    update: updates[item.id],
+                                    onStart: { confirmPackage(item, "start") },
+                                    onStop: { confirmPackage(item, "stop") },
+                                    onUpgrade: { confirmUpgrade(item, updates[item.id]) })
+                    }
+                }
+            }
+        } else {
+            Section {
+                ForEach(visible) { item in
+                    PackageRow(item: item, update: updates[item.id])
+                        .swipeActions(edge: .trailing) {
+                            Button(item.isRunning ? "Arrêter" : "Démarrer",
+                                   systemImage: item.isRunning ? "stop.circle" : "play.circle") {
+                                confirmPackage(item, item.isRunning ? "stop" : "start")
+                            }
+                            .tint(item.isRunning ? Palette.warn : Palette.ok)
+                            if updates[item.id] != nil {
+                                Button("Mettre à jour", systemImage: "arrow.up.circle") {
+                                    confirmUpgrade(item, updates[item.id])
+                                }
+                                .tint(.accentColor)
+                            }
+                        }
+                        .contextMenu {
+                            packageMenu(item, updates[item.id])
+                        }
+                }
+            } header: {
+                Text("Paquets · \(visible.count)")
+            } footer: {
+                Text("DSM interrompt un paquet le temps de sa mise à jour. Le statut se rafraîchit quelques secondes après l'action.")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func packageMenu(_ item: SynoPackage, _ update: SynoPackageUpdate?) -> some View {
+        if item.startable {
+            Button(item.isRunning ? "Arrêter" : "Démarrer",
+                   systemImage: item.isRunning ? "stop.circle" : "play.circle") {
+                confirmPackage(item, item.isRunning ? "stop" : "start")
+            }
+        }
+        if let update {
+            Button("Mettre à jour vers \(update.version ?? "?")",
+                   systemImage: "arrow.up.circle") {
+                confirmUpgrade(item, update)
+            }
+        }
+    }
+
+    /// Les paquets à mettre à jour remontent en tête, puis ceux qui tournent :
+    /// c'est l'ordre dans lequel on lit un NAS.
+    private func visiblePackages(_ response: SynoPackagesResponse) -> [SynoPackage] {
+        let updates = response.updatesByID
+        return response.packages
+            .filter { !onlyRunning || $0.isRunning }
+            .filter { $0.matches(normalizedSearch) }
+            .sorted { left, right in
+                let leftUpdate = updates[left.id] != nil
+                let rightUpdate = updates[right.id] != nil
+                if leftUpdate != rightUpdate { return leftUpdate }
+                if left.isRunning != right.isRunning { return left.isRunning }
+                return left.name.localizedStandardCompare(right.name) == .orderedAscending
+            }
+    }
+
     // MARK: - Partages
 
     @ViewBuilder
@@ -273,6 +482,19 @@ struct SynologyDetailView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(share.name)
                                     .font(.subheadline)
+                                if share.encryption || share.enableRecycleBin {
+                                    // Deux propriétés qui changent ce qu'on
+                                    // peut récupérer d'un partage vidé par
+                                    // erreur : elles se voient sans ouvrir.
+                                    HStack(spacing: 5) {
+                                        if share.encryption {
+                                            TagChip(text: "chiffré", symbol: "lock.fill")
+                                        }
+                                        if share.enableRecycleBin {
+                                            TagChip(text: "corbeille", symbol: "trash")
+                                        }
+                                    }
+                                }
                                 if let desc = share.desc, !desc.isEmpty {
                                     Text(desc)
                                         .font(.caption)
@@ -299,6 +521,10 @@ struct SynologyDetailView: View {
 
     @ViewBuilder
     private var systemTab: some View {
+        LoadableSection(state: dsm, retry: { await loadDSM(force: true) }) { update in
+            dsmSection(update)
+        }
+
         LoadableSection(state: services, retry: { await loadServices(force: true) }) { response in
             if let reason = response.reason {
                 Section {
@@ -371,6 +597,95 @@ struct SynologyDetailView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Mise à jour DSM
+
+    @ViewBuilder
+    private func dsmSection(_ update: SynoDSMUpdate) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: update.available
+                          ? "arrow.up.circle.fill" : "checkmark.seal.fill")
+                        .foregroundStyle(update.available ? Palette.warn : Palette.ok)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if update.available {
+                            Text("DSM \(update.version ?? "") disponible")
+                                .font(.subheadline.weight(.medium))
+                            Text([update.current.map { "installé : \($0)" },
+                                  update.typeLabel,
+                                  update.requiresReboot ? "redémarrage requis" : nil]
+                                .compactMap { $0 }
+                                .joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text("DSM est à jour")
+                                .font(.subheadline.weight(.medium))
+                            Text(update.current.map { "version \($0)" } ?? "version inconnue")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                }
+
+                if let reason = update.reason {
+                    Label(reason, systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if update.available {
+                    if let download = update.download {
+                        MetricBar(title: "Téléchargement \(download.status ?? "")",
+                                  value: download.percent ?? (download.finished ? 100 : 0),
+                                  detail: download.finished
+                                      ? "terminé"
+                                      : Format.percent(download.percent, digits: 0),
+                                  warnAt: 101, criticalAt: 102)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            confirmDSMStep(.download, update)
+                        } label: {
+                            Label("Télécharger", systemImage: "arrow.down.circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!update.canDownload || update.isDownloaded)
+
+                        Button {
+                            confirmDSMStep(.install, update)
+                        } label: {
+                            Label("Installer", systemImage: "arrow.up.circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Palette.danger)
+                        .disabled(!update.canInstall)
+                    }
+
+                    Text("Le téléchargement seul n'interrompt rien : on peut préparer la mise à jour maintenant et l'installer plus tard. L'installation redémarre le NAS.")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let auto = update.autoUpdate {
+                    Text("Mise à jour automatique DSM : \(auto ? "activée" : "désactivée") (réglage géré depuis DSM)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        } header: {
+            Text("Mise à jour DSM")
+        }
+        .listRowBackground(Color.clear)
     }
 
     // MARK: - Accès
@@ -486,6 +801,114 @@ struct SynologyDetailView: View {
         }
     }
 
+    // MARK: - Paquets
+
+    private func confirmPackage(_ item: SynoPackage, _ action: String) {
+        let stopping = action == "stop"
+        let title = stopping ? "Arrêter « \(item.name) » ?" : "Démarrer « \(item.name) » ?"
+        runner.confirm(
+            title,
+            message: stopping
+                ? "Le paquet s'arrête sur \(host.name) : ce qu'il sert devient indisponible jusqu'à son redémarrage."
+                : "Le paquet démarre sur \(host.name).",
+            confirmLabel: stopping ? "Arrêter" : "Démarrer",
+            isDestructive: stopping
+        ) { [client = session.client, hostID = host.id, packageID = item.id, name = item.name] in
+            guard let client else { return nil }
+            try await client.perform(
+                "/synology/\(hostID)/package",
+                body: SynoPackageActionPayload(packageID: packageID, action: action))
+            return "« \(name) » \(stopping ? "arrêté" : "démarré")."
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            await loadPackages(force: true)
+        }
+    }
+
+    private func confirmUpgrade(_ item: SynoPackage, _ update: SynoPackageUpdate?) {
+        let target = update?.version ?? "la dernière version"
+        runner.confirm(
+            "Mettre à jour « \(item.name) » ?",
+            message: "Le paquet passe de \(item.version ?? "?") à \(target) sur \(host.name). DSM l'interrompt le temps de l'installation.",
+            confirmLabel: "Mettre à jour",
+            isDestructive: false
+        ) { [client = session.client, hostID = host.id, packageID = item.id, name = item.name] in
+            guard let client else { return nil }
+            let response = try await client.perform(
+                "/synology/\(hostID)/package/upgrade",
+                body: SynoPackageUpgradePayload(packageID: packageID))
+            let detail = response["detail"]?.stringValue
+            return detail ?? "Mise à jour de « \(name) » lancée."
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            await loadPackages(force: true)
+        }
+    }
+
+    private func confirmUpgradeAll(_ response: SynoPackagesResponse) {
+        let names = response.updates.map(\.name).joined(separator: ", ")
+        runner.confirm(
+            "Mettre à jour tous les paquets ?",
+            message: "\(Format.plural(response.updates.count, "paquet")) seront mis à jour sur \(host.name) : \(names).\n\nDSM interrompt chaque paquet le temps de son installation. Un refus sur l'un n'empêche pas les autres.",
+            confirmLabel: "Tout mettre à jour",
+            isDestructive: false
+        ) { [client = session.client, hostID = host.id] in
+            guard let client else { return nil }
+            let result: SynoUpgradeAllResult = try await client.post(
+                "/synology/\(hostID)/packages/upgrade-all",
+                body: SynoUpgradeAllPayload(packageIDs: nil))
+            return result.report
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            await loadPackages(force: true)
+        }
+    }
+
+    // MARK: - DSM et alimentation
+
+    private func confirmDSMStep(_ step: SynoDSMStep, _ update: SynoDSMUpdate) {
+        let installing = step == .install
+        runner.confirm(
+            installing ? "Installer la mise à jour DSM ?" : "Télécharger la mise à jour DSM ?",
+            message: installing
+                ? "\(host.name) installera DSM \(update.version ?? "?") puis redémarrera. Partages, paquets et machines virtuelles hébergés seront interrompus plusieurs minutes."
+                : "Le paquet de mise à jour DSM \(update.version ?? "") est téléchargé sur \(host.name). Rien n'est interrompu à ce stade.",
+            confirmLabel: installing ? "Installer et redémarrer" : "Télécharger",
+            isDestructive: installing
+        ) { [client = session.client, hostID = host.id] in
+            guard let client else { return nil }
+            let _: SynoDSMStepResult = try await client.post("/synology/\(hostID)/dsm-update/\(step.rawValue)")
+            return installing
+                ? "Installation lancée — le NAS va redémarrer."
+                : "Téléchargement lancé sur le NAS."
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(4))
+            await loadDSM(force: true)
+        }
+    }
+
+    private func confirmPower(_ action: String) {
+        let rebooting = action == "reboot"
+        runner.confirm(
+            rebooting ? "Redémarrer \(host.name) ?" : "Éteindre \(host.name) ?",
+            message: rebooting
+                ? "Le NAS redémarre : partages, paquets et machines virtuelles deviennent injoignables le temps du cycle."
+                : "Le NAS s'éteint. Sans accès physique pour le rallumer, il faudra passer par l'interface de sa box ou son bouton d'alimentation.",
+            confirmLabel: rebooting ? "Redémarrer" : "Éteindre",
+            isDestructive: true
+        ) { [client = session.client, hostID = host.id] in
+            guard let client else { return nil }
+            try await client.perform("/hosts/\(hostID)/power/\(action)")
+            return rebooting
+                ? "Redémarrage demandé — le NAS revient en quelques minutes."
+                : "Extinction demandée."
+        }
+    }
+
     // MARK: - Réseau
 
     private var normalizedSearch: String {
@@ -497,11 +920,37 @@ struct SynologyDetailView: View {
     private func loadTab(force: Bool = false) async {
         switch tab {
         case .storage: break
+        case .packages: await loadPackages(force: force)
         case .shares: await loadShares(force: force)
         case .system:
+            await loadDSM(force: force)
             await loadServices(force: force)
             await loadTasks(force: force)
         case .access: await loadAccess(force: force)
+        }
+    }
+
+    private func loadPackages(force: Bool) async {
+        guard force || packages.value == nil, let client = session.client else { return }
+        packages.begin()
+        do {
+            packages = .loaded(try await client.get("/synology/\(host.id)/packages"))
+        } catch let error as APIError {
+            if !error.isCancellation { packages = .failed(error) }
+        } catch {
+            packages = .failed(APIError.transport(error))
+        }
+    }
+
+    private func loadDSM(force: Bool) async {
+        guard force || dsm.value == nil, let client = session.client else { return }
+        dsm.begin()
+        do {
+            dsm = .loaded(try await client.get("/synology/\(host.id)/dsm-update"))
+        } catch let error as APIError {
+            if !error.isCancellation { dsm = .failed(error) }
+        } catch {
+            dsm = .failed(APIError.transport(error))
         }
     }
 
@@ -555,13 +1004,14 @@ struct SynologyDetailView: View {
 }
 
 enum SynoTab: String, CaseIterable, Identifiable {
-    case storage, shares, system, access
+    case storage, packages, shares, system, access
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
         case .storage: "Stockage"
+        case .packages: "Paquets"
         case .shares: "Partages"
         case .system: "Système"
         case .access: "Accès"
@@ -670,6 +1120,109 @@ private struct DiskRow: View {
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct PackageRow: View {
+    let item: SynoPackage
+    let update: SynoPackageUpdate?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Circle()
+                .fill(item.isRunning ? Palette.ok : Palette.idle)
+                .frame(width: 8, height: 8)
+                .padding(.top, 6)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.name)
+                    .font(.subheadline)
+                    .lineLimit(1)
+                Text([item.version.map { "v\($0)" }, item.id]
+                    .compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if let update {
+                    StatusBadge(text: "→ \(update.version ?? "?")", color: Palette.warn,
+                                symbol: update.security
+                                    ? "exclamationmark.shield.fill" : "arrow.up.circle.fill")
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            VStack(alignment: .trailing, spacing: 3) {
+                StatusBadge(text: item.statusLabel,
+                            color: item.isRunning ? Palette.ok : Palette.idle)
+                if let description = item.description, !description.isEmpty {
+                    Text(description)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .frame(maxWidth: 110, alignment: .trailing)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+        .opacity(item.isRunning ? 1 : 0.7)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Carte d'un paquet : la même information que la ligne, disposée pour une
+/// grille — utile quand le NAS en héberge beaucoup et qu'on cherche un nom.
+private struct PackageCard: View {
+    let item: SynoPackage
+    let update: SynoPackageUpdate?
+    let onStart: () -> Void
+    let onStop: () -> Void
+    let onUpgrade: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(item.isRunning ? Palette.ok : Palette.idle)
+                    .frame(width: 8, height: 8)
+                Text(item.name)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+
+            Text(item.version.map { "v\($0)" } ?? Format.placeholder)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+
+            if let update {
+                Text("→ \(update.version ?? "?")")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(Palette.warn)
+            } else {
+                Text("à jour")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
+            if item.startable {
+                Button(item.isRunning ? "Arrêter" : "Démarrer",
+                       systemImage: item.isRunning ? "stop.circle" : "play.circle") {
+                    item.isRunning ? onStop() : onStart()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .tint(item.isRunning ? Palette.warn : Palette.ok)
+            }
+            if update != nil {
+                Button("Mettre à jour", systemImage: "arrow.up.circle", action: onUpgrade)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
     }
 }
 

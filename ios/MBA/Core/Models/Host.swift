@@ -3,7 +3,7 @@ import Foundation
 /// Nature d'une machine supervisée. Détermine ce qui est collecté, ce qui est
 /// affiché sur sa fiche et les actions proposées.
 enum HostKind: String, Codable, CaseIterable, Sendable {
-    case linux, proxmox, synology, docker, pbs, homeassistant, ipmi, ups, generic
+    case linux, proxmox, synology, docker, pbs, homeassistant, ipmi, ups, ubiquiti, generic
 
     var label: String {
         switch self {
@@ -15,6 +15,7 @@ enum HostKind: String, Codable, CaseIterable, Sendable {
         case .homeassistant: "Home Assistant"
         case .ipmi: "IPMI / BMC"
         case .ups: "Onduleur NUT"
+        case .ubiquiti: "UniFi"
         case .generic: "Générique"
         }
     }
@@ -29,6 +30,7 @@ enum HostKind: String, Codable, CaseIterable, Sendable {
         case .homeassistant: "house"
         case .ipmi: "cpu"
         case .ups: "battery.100.bolt"
+        case .ubiquiti: "wifi.router"
         case .generic: "network"
         }
     }
@@ -41,16 +43,54 @@ enum HostKind: String, Codable, CaseIterable, Sendable {
         case .pbs: 8007
         case .homeassistant: 8123
         case .ipmi: 443
+        case .ubiquiti: 443
         case .ups: 3493
         case .generic: 80
         }
     }
 
     /// Un BMC n'a ni processeur ni système de fichiers : sa fiche ne montre pas
-    /// les mêmes choses qu'un serveur Linux.
-    var hasSystemMetrics: Bool { self != .ipmi && self != .generic && self != .ups }
+    /// les mêmes choses qu'un serveur Linux. Un contrôleur UniFi se consulte par
+    /// son API, il n'expose aucun système d'exploitation à superviser.
+    var hasSystemMetrics: Bool {
+        switch self {
+        case .ipmi, .generic, .ups, .ubiquiti: false
+        default: true
+        }
+    }
+
     var supportsTerminal: Bool { self == .linux || self == .docker }
     var supportsPackageUpgrade: Bool { self == .linux || self == .docker }
+
+    /// Types d'identifiant que le serveur accepte pour ce type d'hôte
+    /// (`EXPECTED_KINDS` côté API). Vide : aucun rapprochement n'est imposé, on
+    /// propose donc tout le coffre plutôt que de barrer un choix légitime.
+    var acceptedCredentialKinds: [CredentialKind] {
+        switch self {
+        case .linux, .docker: [.sshKey, .sshPassword]
+        case .proxmox: [.apiToken, .token, .sshPassword]
+        case .pbs: [.apiToken, .token]
+        case .synology: [.sshPassword, .basic]
+        case .homeassistant: [.token, .apiToken]
+        case .ipmi: [.sshPassword, .basic, .apiToken]
+        case .ubiquiti: [.unifi]
+        case .ups, .generic: []
+        }
+    }
+
+    /// Une phrase pour expliquer ce qu'attend ce type d'hôte, quand il l'impose.
+    var credentialHint: String? {
+        switch self {
+        case .linux, .docker: "Une clé SSH ou un mot de passe SSH."
+        case .proxmox: "Un jeton d'API Proxmox."
+        case .pbs: "Un jeton d'API PBS."
+        case .synology: "Un compte DSM (mot de passe)."
+        case .homeassistant: "Un jeton d'accès longue durée."
+        case .ipmi: "Un compte du contrôleur BMC."
+        case .ubiquiti: "Une clé d'API UniFi."
+        case .ups, .generic: nil
+        }
+    }
 }
 
 enum HostStatus: String, Codable, Sendable {
@@ -155,4 +195,76 @@ struct HostChild: Codable, Identifiable, Hashable, Sendable {
     let name: String
     let kind: String
     let status: String
+}
+
+// MARK: - Corps de requêtes
+
+/// Corps de `POST /hosts` : la machine telle que le formulaire la déclare.
+struct HostCreateBody: Encodable, Sendable {
+    var name: String
+    var kind: HostKind
+    var address: String
+    var port: Int?
+    var credentialID: Int?
+    var tags: [String]
+    var enabled: Bool
+
+    init(name: String, kind: HostKind, address: String, port: Int? = nil,
+         credentialID: Int? = nil, tags: [String] = [], enabled: Bool = true) {
+        self.name = name
+        self.kind = kind
+        self.address = address
+        self.port = port
+        self.credentialID = credentialID
+        self.tags = tags
+        self.enabled = enabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, kind, address, port, tags, enabled
+        case credentialID = "credential_id"
+    }
+}
+
+/// Corps de `PATCH /hosts/{id}`. Le serveur ne modifie que les clés envoyées :
+/// les optionnels à `nil` disparaissent donc à l'encodage, ce qui est le
+/// comportement voulu.
+struct HostPatchBody: Encodable, Sendable {
+    var name: String?
+    var kind: HostKind?
+    var address: String?
+    var port: Int?
+    var credentialID: Int?
+    var tags: [String]?
+    var enabled: Bool?
+
+    init(name: String? = nil, kind: HostKind? = nil, address: String? = nil, port: Int? = nil,
+         credentialID: Int? = nil, tags: [String]? = nil, enabled: Bool? = nil) {
+        self.name = name
+        self.kind = kind
+        self.address = address
+        self.port = port
+        self.credentialID = credentialID
+        self.tags = tags
+        self.enabled = enabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, kind, address, port, tags, enabled
+        case credentialID = "credential_id"
+    }
+}
+
+/// Corps de `POST /hosts/{id}/service`.
+struct ServiceActionBody: Encodable, Sendable {
+    var service: String
+    var action: String
+}
+
+/// Corps de `POST /hosts/{id}/guest` : une action sur un invité Proxmox.
+struct GuestActionBody: Encodable, Sendable {
+    var vmid: Int
+    var kind: String
+    var action: String
+    var node: String?
 }

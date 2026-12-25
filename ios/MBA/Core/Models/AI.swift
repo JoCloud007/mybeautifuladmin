@@ -274,6 +274,71 @@ struct Accelerator: Decodable, Identifiable, Hashable, Sendable {
     }
 }
 
+// MARK: - Types d'endpoint
+
+/// Un dialecte accepté par le serveur, tel que `GET /ai/kinds` le décrit.
+struct AIKind: Decodable, Identifiable, Hashable, Sendable {
+    var kind: String
+    var label: String
+    /// Gestes que ce dialecte sait faire : c'est ce qui décide de ce que
+    /// l'écran propose.
+    var capabilities: [String]
+    var needsKey: Bool
+
+    var id: String { kind }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, label, capabilities
+        case needsKey = "needs_key"
+    }
+
+    init(kind: String, label: String, capabilities: [String] = [], needsKey: Bool = false) {
+        self.kind = kind
+        self.label = label
+        self.capabilities = capabilities
+        self.needsKey = needsKey
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = (try? c.decode(String.self, forKey: .kind)) ?? "ollama"
+        label = (try? c.decode(String.self, forKey: .label)) ?? kind
+        capabilities = (try? c.decode([String].self, forKey: .capabilities)) ?? []
+        needsKey = (try? c.decode(Bool.self, forKey: .needsKey)) ?? false
+    }
+
+    /// Ce que ce dialecte sait faire, en une phrase pour le formulaire.
+    var summary: String {
+        if capabilities.isEmpty { return "Aucun geste particulier." }
+        let names = capabilities.map { capability -> String in
+            switch capability {
+            case "chat": "dialogue"
+            case "pull": "téléchargement de modèles"
+            case "delete": "suppression de modèles"
+            case "unload": "déchargement"
+            default: capability
+            }
+        }
+        return "Sait faire : " + names.joined(separator: ", ") + "."
+    }
+}
+
+/// Corps de `POST /ai/endpoints`.
+struct AIEndpointBody: Encodable, Sendable {
+    var name: String
+    var url: String
+    var hostID: Int?
+    var kind: String
+    var enabled: Bool
+    var apiKey: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, url, kind, enabled
+        case hostID = "host_id"
+        case apiKey = "api_key"
+    }
+}
+
 // MARK: - Dialogue
 
 /// Un tour de conversation.
@@ -359,6 +424,15 @@ struct PullProgress: Sendable {
     var total: Double?
     var error: String?
     var done: Bool
+
+    init(status: String? = nil, completed: Double? = nil, total: Double? = nil,
+         error: String? = nil, done: Bool = false) {
+        self.status = status
+        self.completed = completed
+        self.total = total
+        self.error = error
+        self.done = done
+    }
 
     init(chunk: JSONValue) {
         status = chunk["status"]?.stringValue

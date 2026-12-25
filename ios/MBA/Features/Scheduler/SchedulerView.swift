@@ -10,7 +10,25 @@ struct SchedulerView: View {
     @State private var state: Loadable<ScheduleList> = .idle
     @State private var search = ""
     @State private var runner = ActionRunner()
-    @State private var isCreating = false
+    @State private var editor: EditorMode?
+
+    /// Création ou modification : les deux passent par le même formulaire.
+    private enum EditorMode: Identifiable {
+        case create
+        case edit(Schedule)
+
+        var id: String {
+            switch self {
+            case .create: "create"
+            case .edit(let schedule): "edit-\(schedule.id)"
+            }
+        }
+
+        var schedule: Schedule? {
+            if case .edit(let schedule) = self { return schedule }
+            return nil
+        }
+    }
 
     var body: some View {
         List {
@@ -35,7 +53,7 @@ struct SchedulerView: View {
                                 : "Aucune planification ne correspond à « \(search) ».",
                             symbol: "calendar.badge.clock",
                             actionTitle: list.schedules.isEmpty ? "Créer une planification" : nil,
-                            action: list.schedules.isEmpty ? { isCreating = true } : nil)
+                            action: list.schedules.isEmpty ? { editor = .create } : nil)
                             .listRowBackground(Color.clear)
                     }
                 } else {
@@ -73,13 +91,12 @@ struct SchedulerView: View {
         .task { await load() }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("Nouvelle planification", systemImage: "plus") { isCreating = true }
+                Button("Nouvelle planification", systemImage: "plus") { editor = .create }
             }
         }
-        .sheet(isPresented: $isCreating) {
-            ScheduleEditor { payload in
-                try await create(payload)
-            }
+        .sheet(item: $editor) { mode in
+            ScheduleEditor(existing: mode.schedule,
+                           onSave: { draft in try await save(draft, existing: mode.schedule) })
         }
         .navigationDestination(for: Schedule.self) { schedule in
             ScheduleDetailView(
@@ -87,7 +104,8 @@ struct SchedulerView: View {
                 timezone: state.value?.timezone ?? "UTC",
                 onRun: { await run(schedule) },
                 onToggle: { await toggle(schedule) },
-                onDelete: { await delete(schedule) })
+                onDelete: { await delete(schedule) },
+                onEdit: { editor = .edit(schedule) })
         }
         .actionResult(runner)
     }
@@ -105,6 +123,10 @@ struct SchedulerView: View {
                 Task { await toggle(schedule) }
             }
             .tint(schedule.enabled ? Palette.warn : Palette.ok)
+            Button("Modifier", systemImage: "pencil") {
+                editor = .edit(schedule)
+            }
+            .tint(.accentColor)
         }
         .swipeActions(edge: .leading) {
             Button("Exécuter", systemImage: "play.fill") {
@@ -135,7 +157,7 @@ struct SchedulerView: View {
                 }
 
                 if let next {
-                    Label("Prochaine exécution \(Format.dateTime(next)) · \(Format.ago(next).replacingOccurrences(of: "il y a", with: "dans"))",
+                    Label("Prochaine exécution \(ScheduleCountdown.label(for: next)) · \(Format.dateTime(next))",
                           systemImage: "clock")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -215,9 +237,15 @@ struct SchedulerView: View {
         confirmDelete(schedule)
     }
 
-    private func create(_ payload: SchedulePayload) async throws {
+    /// Création (`POST`) ou modification (`PATCH` avec le patch complet).
+    private func save(_ draft: ScheduleDraft, existing: Schedule?) async throws {
         guard let client = session.client else { return }
-        let _: Schedule = try await client.post("/schedules", body: payload)
+        if let existing {
+            let _: Schedule = try await client.patch("/schedules/\(existing.id)",
+                                                     body: draft.patch)
+        } else {
+            let _: Schedule = try await client.post("/schedules", body: draft.payload)
+        }
         await load()
     }
 
@@ -278,7 +306,7 @@ private struct ScheduleRow: View {
                                         ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                     }
                     if schedule.enabled, let next = schedule.nextRun {
-                        Text("le \(Format.dateTime(next))")
+                        Text(ScheduleCountdown.label(for: next))
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
@@ -310,6 +338,7 @@ private struct ScheduleDetailView: View {
     let onRun: () async -> Void
     let onToggle: () async -> Void
     let onDelete: () async -> Void
+    let onEdit: () -> Void
 
     var body: some View {
         ScrollView {
@@ -343,7 +372,7 @@ private struct ScheduleDetailView: View {
                         LabeledValue(label: "Fuseau", value: timezone)
                         LabeledValue(label: "Prochaine",
                                      value: schedule.enabled
-                                         ? Format.fullDate(schedule.nextRun)
+                                         ? "\(ScheduleCountdown.label(for: schedule.nextRun)) · \(Format.fullDate(schedule.nextRun))"
                                          : "suspendue")
                         LabeledValue(label: "Dernière", value: schedule.lastRun == nil
                                      ? "jamais exécutée"
@@ -351,7 +380,17 @@ private struct ScheduleDetailView: View {
                     }
                 }
 
-                SectionBox("Cibles · \(schedule.targets)", symbol: schedule.targetKind.symbol) {
+                if !schedule.params.isEmpty {
+                    SectionBox("Paramètres", symbol: "slider.horizontal.3") {
+                        VStack(spacing: 10) {
+                            ForEach(schedule.paramLines) { entry in
+                                LabeledValue(label: entry.label, value: entry.value, monospaced: true)
+                            }
+                        }
+                    }
+                }
+
+                SectionBox("Cibles", symbol: "server.rack") {
                     VStack(alignment: .leading, spacing: 8) {
                         LabeledValue(label: "Portée", value: schedule.targetKind.label)
                         if schedule.targetNames.isEmpty {
@@ -391,6 +430,11 @@ private struct ScheduleDetailView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(schedule.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Modifier", systemImage: "pencil") { onEdit() }
+            }
+        }
     }
 
     private var actions: some View {
@@ -426,14 +470,77 @@ private struct ScheduleDetailView: View {
     }
 }
 
-// MARK: - Création
+/// Une ligne de paramètre, dans un ordre stable — un dictionnaire JSON n'en a
+/// aucun, et deux exécutions du formulaire les afficheraient dans un autre ordre.
+private struct ScheduleParamLine: Identifiable, Hashable {
+    let id: String
+    let label: String
+    let value: String
+}
 
-/// Formulaire de création, avec aperçu du serveur avant enregistrement.
+private extension Schedule {
+    /// Paramètres mis en lignes lisibles.
+    var paramLines: [ScheduleParamLine] {
+        var lines: [ScheduleParamLine] = []
+        if let service = params.string("service") {
+            lines.append(ScheduleParamLine(id: "service", label: "Service", value: service))
+        }
+        if let container = params.string("container") {
+            lines.append(ScheduleParamLine(id: "container", label: "Conteneur", value: container))
+        }
+        if let mode = params.string("mode") {
+            lines.append(ScheduleParamLine(id: "mode", label: "Opération",
+                                           value: ScheduleOperation(rawValue: mode)?.label ?? mode))
+        }
+        if let targets = params["targets"]?.arrayValue {
+            let names = targets.compactMap { $0.stringValue }
+                .map { PruneTarget(rawValue: $0)?.label ?? $0 }
+            if !names.isEmpty {
+                lines.append(ScheduleParamLine(id: "targets", label: "Ressources purgées",
+                                               value: names.joined(separator: ", ")))
+            }
+        }
+        if let command = params.string("command") {
+            lines.append(ScheduleParamLine(id: "command", label: "Commande", value: command))
+        }
+        return lines
+    }
+}
+
+// MARK: - Création / édition
+
+/// Brouillon de formulaire : ce que l'écran affiche, prêt à partir en `POST`
+/// (création) comme en `PATCH` (modification).
+private struct ScheduleDraft {
+    var name: String
+    var action: ScheduleAction
+    var targetKind: TargetKind
+    var targetValue: String?
+    var params: [String: JSONValue]
+    var cron: String
+    var enabled: Bool
+
+    var payload: SchedulePayload {
+        SchedulePayload(name: name, action: action.rawValue,
+                        targetKind: targetKind.rawValue, targetValue: targetValue,
+                        params: params, cron: cron, enabled: enabled)
+    }
+
+    /// Patch complet : nom, action, cible, cron, paramètres et état actif.
+    var patch: SchedulePatch {
+        SchedulePatch(name: name, action: action.rawValue,
+                      targetKind: targetKind.rawValue, targetValue: targetValue,
+                      params: params, cron: cron, enabled: enabled)
+    }
+}
+
+/// Formulaire de création et d'édition, avec aperçu du serveur avant enregistrement.
 ///
 /// L'aperçu n'est pas un ornement : une expression cron et une cible se jugent
 /// mal de tête, et se corrigent très mal une fois la tâche partie en production.
 private struct ScheduleEditor: View {
-    let onSave: (SchedulePayload) async throws -> Void
+    let existing: Schedule?
+    let onSave: (ScheduleDraft) async throws -> Void
 
     @Environment(SessionStore.self) private var session
     @Environment(\.dismiss) private var dismiss
@@ -446,99 +553,27 @@ private struct ScheduleEditor: View {
     @State private var selectedKinds: Set<String> = []
     @State private var cron = CronPreset.all[1].expression
     @State private var usesCustomCron = false
-    @State private var parameter = ""
+    @State private var serviceName = ""
+    @State private var containerName = ""
+    @State private var operation: ScheduleOperation = .restart
+    @State private var pruneTargets: Set<PruneTarget> = [.containers, .buildCache]
+    @State private var command = ""
+    @State private var enabled = true
 
     @State private var hosts: [Host] = []
     @State private var preview: SchedulePreview?
     @State private var previewError: APIError?
     @State private var isSaving = false
     @State private var saveError: APIError?
+    @State private var didPrepare = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    TextField("Nom", text: $name)
-                        .textInputAutocapitalization(.sentences)
-                    Picker("Action", selection: $action) {
-                        ForEach(ScheduleAction.allCases) { action in
-                            Label(action.label, systemImage: action.symbol).tag(action)
-                        }
-                    }
-                    if let requirement = action.requiredParameter {
-                        TextField(requirement.placeholder, text: $parameter)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(action == .command ? .callout.monospaced() : .callout)
-                    }
-                } header: {
-                    Text("Tâche")
-                } footer: {
-                    if let requirement = action.requiredParameter {
-                        Text("\(requirement.label) — obligatoire pour cette action.")
-                    } else if action.isDisruptive {
-                        Text("Les services hébergés seront interrompus à chaque exécution.")
-                    }
-                }
-
-                Section("Cibles") {
-                    Picker("Portée", selection: $targetKind) {
-                        ForEach(TargetKind.allCases) { Text($0.label).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-
-                    switch targetKind {
-                    case .host:
-                        ForEach(hosts) { host in
-                            SelectableRow(label: host.name, detail: host.address,
-                                          symbol: host.kind.symbol,
-                                          isOn: selectedHosts.contains(host.id)) {
-                                toggle(&selectedHosts, host.id)
-                            }
-                        }
-                    case .tag:
-                        ForEach(availableTags, id: \.self) { tag in
-                            SelectableRow(label: tag, detail: nil, symbol: "tag",
-                                          isOn: selectedTags.contains(tag)) {
-                                toggle(&selectedTags, tag)
-                            }
-                        }
-                    case .kind:
-                        ForEach(availableKinds, id: \.self) { kind in
-                            SelectableRow(label: HostKind(rawValue: kind)?.label ?? kind,
-                                          detail: nil,
-                                          symbol: HostKind(rawValue: kind)?.symbol ?? "square",
-                                          isOn: selectedKinds.contains(kind)) {
-                                toggle(&selectedKinds, kind)
-                            }
-                        }
-                    case .all:
-                        Label("Toutes les machines activées.", systemImage: "globe")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Section {
-                    Picker("Fréquence", selection: $cron) {
-                        ForEach(CronPreset.all) { Text($0.label).tag($0.expression) }
-                        if usesCustomCron {
-                            Text("Personnalisée").tag(cron)
-                        }
-                    }
-                    Toggle("Expression personnalisée", isOn: $usesCustomCron)
-                    if usesCustomCron {
-                        TextField("0 3 * * *", text: $cron)
-                            .font(.callout.monospaced())
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
-                } header: {
-                    Text("Fréquence")
-                } footer: {
-                    Text("Format cron à cinq champs : minute, heure, jour du mois, mois, jour de la semaine.")
-                }
-
+                taskSection
+                parametersSection
+                targetsSection
+                scheduleSection
                 previewSection
 
                 if let saveError {
@@ -549,19 +584,214 @@ private struct ScheduleEditor: View {
                     }
                 }
             }
-            .navigationTitle("Planification")
+            .navigationTitle(existing == nil ? "Nouvelle planification" : "Modifier la planification")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Annuler") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Créer") { Task { await save() } }
+                    Button(existing == nil ? "Créer" : "Enregistrer") { Task { await save() } }
                         .disabled(!isValid || isSaving)
                 }
             }
-            .task { await loadHosts() }
+            .task {
+                await loadHosts()
+                prepareIfNeeded()
+            }
             .task(id: previewKey) { await loadPreview() }
+        }
+    }
+
+    // MARK: - Sections
+
+    private var taskSection: some View {
+        Section {
+            TextField("Nom", text: $name)
+                .textInputAutocapitalization(.sentences)
+            Picker("Action", selection: $action) {
+                ForEach(ScheduleAction.allCases) { action in
+                    Label(action.label, systemImage: action.symbol).tag(action)
+                }
+            }
+            Toggle("Active", isOn: $enabled)
+        } header: {
+            Text("Tâche")
+        } footer: {
+            if action.isDisruptive {
+                Text("Les services hébergés seront interrompus à chaque exécution.")
+            } else if !enabled {
+                Text("Suspendue, la planification reste enregistrée mais ne se déclenchera plus.")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var parametersSection: some View {
+        switch action {
+        case .service:
+            Section {
+                TextField("nginx.service", text: $serviceName)
+                    .font(.callout.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Picker("Opération", selection: $operation) {
+                    ForEach(ScheduleOperation.choices(for: .service)) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+            } header: {
+                Text("Service systemd")
+            } footer: {
+                Text("Le nom du service est obligatoire — `nginx` et `nginx.service` désignent la même unité.")
+            }
+
+        case .container:
+            Section {
+                TextField("nom ou identifiant", text: $containerName)
+                    .font(.callout.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Picker("Opération", selection: $operation) {
+                    ForEach(ScheduleOperation.choices(for: .container)) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+            } header: {
+                Text("Conteneur Docker")
+            } footer: {
+                Text("Le conteneur est désigné par son nom ou son identifiant, tel que `docker ps` l'affiche.")
+            }
+
+        case .prune:
+            Section {
+                ForEach(PruneTarget.allCases) { target in
+                    Button {
+                        togglePrune(target)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: target.symbol)
+                                .foregroundStyle(.secondary)
+                                .imageScale(.small)
+                                .frame(width: 20)
+                            Text(target.label)
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 6)
+                            Image(systemName: pruneTargets.contains(target) ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(pruneTargets.contains(target)
+                                                 ? Color.accentColor : Color.secondary.opacity(0.5))
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+                HStack {
+                    Button("Tout cocher") { pruneTargets = Set(PruneTarget.allCases) }
+                    Spacer()
+                    Button("Vider") { pruneTargets.removeAll() }
+                        .disabled(pruneTargets.isEmpty)
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
+            } header: {
+                Text("Ressources à purger")
+            } footer: {
+                Text("Une liste vide ne purgerait rien : coche au moins une ressource.")
+            }
+
+        case .command:
+            Section {
+                TextField("/usr/local/bin/backup.sh --quiet", text: $command, axis: .vertical)
+                    .font(.callout.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .lineLimit(3...8)
+            } header: {
+                Text("Commande")
+            } footer: {
+                Text("Exécutée via SSH avec le compte associé à l'hôte. Sortie et code de retour journalisés.")
+            }
+
+        default:
+            EmptyView()
+        }
+    }
+
+    private var targetsSection: some View {
+        Section {
+            Picker("Portée", selection: $targetKind) {
+                ForEach(TargetKind.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+
+            if targetKind != .all {
+                HStack {
+                    Text(Format.plural(selectedCount, "cible sélectionnée", "cibles sélectionnées"))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 6)
+                    Button("Tout cocher") { selectAll() }
+                        .disabled(choiceCount == 0)
+                    Button("Vider") { clearSelection() }
+                        .disabled(selectedCount == 0)
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
+            }
+
+            switch targetKind {
+            case .host:
+                ForEach(hosts) { host in
+                    SelectableRow(label: host.name, detail: host.address,
+                                  symbol: host.kind.symbol,
+                                  isOn: selectedHosts.contains(host.id)) {
+                        toggle(&selectedHosts, host.id)
+                    }
+                }
+            case .tag:
+                ForEach(availableTags, id: \.self) { tag in
+                    SelectableRow(label: tag, detail: nil, symbol: "tag",
+                                  isOn: selectedTags.contains(tag)) {
+                        toggle(&selectedTags, tag)
+                    }
+                }
+            case .kind:
+                ForEach(availableKinds, id: \.self) { kind in
+                    SelectableRow(label: HostKind(rawValue: kind)?.label ?? kind,
+                                  detail: nil,
+                                  symbol: HostKind(rawValue: kind)?.symbol ?? "square",
+                                  isOn: selectedKinds.contains(kind)) {
+                        toggle(&selectedKinds, kind)
+                    }
+                }
+            case .all:
+                Label("Toutes les machines activées, y compris celles ajoutées plus tard.",
+                      systemImage: "globe")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Cibles")
+        }
+    }
+
+    private var scheduleSection: some View {
+        Section {
+            Picker("Fréquence", selection: $cron) {
+                ForEach(CronPreset.all) { Text($0.label).tag($0.expression) }
+                if usesCustomCron {
+                    Text("Personnalisée").tag(cron)
+                }
+            }
+            Toggle("Expression personnalisée", isOn: $usesCustomCron)
+            if usesCustomCron {
+                TextField("0 3 * * *", text: $cron)
+                    .font(.callout.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+        } header: {
+            Text("Fréquence")
+        } footer: {
+            Text("Format cron à cinq champs : minute, heure, jour du mois, mois, jour de la semaine.")
         }
     }
 
@@ -581,7 +811,9 @@ private struct ScheduleEditor: View {
                                  : preview.targets.map(\.name).joined(separator: ", "))
                 ForEach(Array(preview.nextRuns.prefix(3).enumerated()), id: \.offset) { index, date in
                     LabeledValue(label: index == 0 ? "Prochaine" : "Puis",
-                                 value: Format.fullDate(date))
+                                 value: index == 0
+                                     ? "\(ScheduleCountdown.label(for: date)) · \(Format.fullDate(date))"
+                                     : Format.fullDate(date))
                 }
             } else if isValid {
                 HStack {
@@ -624,36 +856,148 @@ private struct ScheduleEditor: View {
         }
     }
 
-    private var params: [String: String] {
-        guard let requirement = action.requiredParameter else { return [:] }
-        let value = parameter.trimmingCharacters(in: .whitespaces)
-        return value.isEmpty ? [:] : [requirement.key: value]
+    private var selectedCount: Int {
+        switch targetKind {
+        case .all: hosts.count
+        case .host: selectedHosts.count
+        case .tag: selectedTags.count
+        case .kind: selectedKinds.count
+        }
+    }
+
+    private var choiceCount: Int {
+        switch targetKind {
+        case .all: hosts.count
+        case .host: hosts.count
+        case .tag: availableTags.count
+        case .kind: availableKinds.count
+        }
+    }
+
+    private var params: [String: JSONValue] {
+        switch action {
+        case .service:
+            var out: [String: JSONValue] = ["mode": .string(operation.rawValue)]
+            let value = serviceName.trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty { out["service"] = .string(value) }
+            return out
+        case .container:
+            var out: [String: JSONValue] = ["mode": .string(operation.rawValue)]
+            let value = containerName.trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty { out["container"] = .string(value) }
+            return out
+        case .prune:
+            let selected = PruneTarget.allCases
+                .filter { pruneTargets.contains($0) }
+                .map { JSONValue.string($0.rawValue) }
+            return selected.isEmpty ? [:] : ["targets": .array(selected)]
+        case .command:
+            let value = command.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? [:] : ["command": .string(value)]
+        case .upgrade, .reboot, .shutdown:
+            return [:]
+        }
     }
 
     private var isValid: Bool {
         guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
         guard cron.split(separator: " ").count == 5 else { return false }
         guard targetKind == .all || targetValue != nil else { return false }
-        if action.requiredParameter != nil, params.isEmpty { return false }
-        return true
+        switch action {
+        case .service: return !serviceName.trimmingCharacters(in: .whitespaces).isEmpty
+        case .container: return !containerName.trimmingCharacters(in: .whitespaces).isEmpty
+        case .command: return !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .prune: return !pruneTargets.isEmpty
+        case .upgrade, .reboot, .shutdown: return true
+        }
     }
 
-    private var payload: SchedulePayload {
-        SchedulePayload(name: name.trimmingCharacters(in: .whitespaces),
-                        action: action.rawValue,
-                        targetKind: targetKind.rawValue,
-                        targetValue: targetValue,
-                        params: params,
-                        cron: cron,
-                        enabled: true)
+    private var draft: ScheduleDraft {
+        ScheduleDraft(name: name.trimmingCharacters(in: .whitespaces),
+                      action: action,
+                      targetKind: targetKind,
+                      targetValue: targetValue,
+                      params: params,
+                      cron: cron,
+                      enabled: enabled)
     }
+
+    private var payload: SchedulePayload { draft.payload }
 
     private var previewKey: String {
-        "\(action.rawValue)|\(targetKind.rawValue)|\(targetValue ?? "")|\(cron)|\(isValid)"
+        "\(action.rawValue)|\(targetKind.rawValue)|\(targetValue ?? "")|\(cron)|\(isValid)|\(paramsKey)"
+    }
+
+    private var paramsKey: String {
+        params.keys.sorted().map { key in
+            "\(key)=\(params[key]?.stringValue ?? "[]")"
+        }.joined(separator: ",")
     }
 
     private func toggle<T: Hashable>(_ set: inout Set<T>, _ value: T) {
         if set.contains(value) { set.remove(value) } else { set.insert(value) }
+    }
+
+    private func togglePrune(_ target: PruneTarget) {
+        if pruneTargets.contains(target) {
+            pruneTargets.remove(target)
+        } else {
+            pruneTargets.insert(target)
+        }
+    }
+
+    private func selectAll() {
+        switch targetKind {
+        case .all: break
+        case .host: selectedHosts = Set(hosts.map(\.id))
+        case .tag: selectedTags = Set(availableTags)
+        case .kind: selectedKinds = Set(availableKinds)
+        }
+    }
+
+    private func clearSelection() {
+        switch targetKind {
+        case .all: break
+        case .host: selectedHosts.removeAll()
+        case .tag: selectedTags.removeAll()
+        case .kind: selectedKinds.removeAll()
+        }
+    }
+
+    // MARK: - Préparation
+
+    /// Remplit le formulaire depuis la planification existante.
+    private func prepareIfNeeded() {
+        guard !didPrepare else { return }
+        didPrepare = true
+        guard let existing else { return }
+
+        name = existing.name
+        action = existing.scheduleAction
+        targetKind = existing.targetKind
+        cron = existing.cron
+        usesCustomCron = CronPreset.label(for: existing.cron) == nil
+        enabled = existing.enabled
+
+        let rawTargets = existing.targetList
+        switch existing.targetKind {
+        case .host: selectedHosts = Set(rawTargets.compactMap { Int($0) })
+        case .tag: selectedTags = Set(rawTargets)
+        case .kind: selectedKinds = Set(rawTargets)
+        case .all: break
+        }
+
+        serviceName = existing.params.string("service") ?? ""
+        containerName = existing.params.string("container") ?? ""
+        command = existing.params.string("command") ?? ""
+        if let mode = existing.params.string("mode"),
+           let parsed = ScheduleOperation(rawValue: mode) {
+            operation = parsed
+        }
+        if let targets = existing.params["targets"]?.arrayValue {
+            let parsed = Set(targets.compactMap { $0.stringValue }.compactMap { PruneTarget(rawValue: $0) })
+            if !parsed.isEmpty { pruneTargets = parsed }
+        }
     }
 
     // MARK: - Réseau
@@ -686,7 +1030,7 @@ private struct ScheduleEditor: View {
         isSaving = true
         defer { isSaving = false }
         do {
-            try await onSave(payload)
+            try await onSave(draft)
             dismiss()
         } catch let error as APIError {
             saveError = error

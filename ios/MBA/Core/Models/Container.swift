@@ -17,6 +17,9 @@ struct Container: Codable, Identifiable, Hashable, Sendable {
     var ports: [JSONValue]
     var stats: [String: JSONValue]
     var labels: [String: JSONValue]
+    /// Étiquettes de la machine qui héberge le conteneur : un conteneur n'en
+    /// porte pas lui-même, ce sont celles de l'hôte qui servent de filtre.
+    var hostTags: [String]
     var updatedAt: Date?
 
     enum CodingKeys: String, CodingKey {
@@ -24,6 +27,7 @@ struct Container: Codable, Identifiable, Hashable, Sendable {
         case hostID = "host_id"
         case hostName = "host_name"
         case hostKind = "host_kind"
+        case hostTags = "host_tags"
         case extID = "ext_id"
         case updatedAt = "updated_at"
     }
@@ -45,21 +49,77 @@ struct Container: Codable, Identifiable, Hashable, Sendable {
         ports = (try? container.decode([JSONValue].self, forKey: .ports)) ?? []
         stats = (try? container.decode([String: JSONValue].self, forKey: .stats)) ?? [:]
         labels = (try? container.decode([String: JSONValue].self, forKey: .labels)) ?? [:]
+        hostTags = (try? container.decode([String].self, forKey: .hostTags)) ?? []
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 
     var isRunning: Bool { state == "running" }
     var isDocker: Bool { kind == "docker" }
+    var isPaused: Bool { state == "paused" }
+
+    /// Invité Proxmox — VM QEMU ou conteneur LXC. Ses actions passent par
+    /// `POST /hosts/{id}/guest`, jamais par l'API Docker.
+    var isGuest: Bool { kind == "qemu" || kind == "lxc" }
+
+    /// Numéro d'invité Proxmox, lu dans `ext_id` (« qemu/104 » → 104).
+    var guestVMID: Int? {
+        guard isGuest else { return nil }
+        return extID.split(separator: "/").last.flatMap { Int($0) }
+    }
+
+    /// Nœud Proxmox qui porte l'invité — l'API le stocke dans `image`.
+    var guestNode: String? {
+        guard isGuest, let image, !image.isEmpty else { return nil }
+        return image
+    }
 
     var cpu: Double? { stats.double("cpu") }
     var memory: Double? { stats.double("mem") }
     var memoryPercent: Double? { stats.double("mem_percent") }
+
+    /// Découpage d'une référence d'image : `ghcr.io/org/app:1.2` → dépôt court
+    /// `app`, dépôt complet et tag. Le tag est vide quand l'image n'en porte
+    /// pas — auquel cas Docker sous-entend `:latest`.
+    struct ImageRef: Hashable, Sendable {
+        var repo: String
+        var full: String
+        var tag: String
+    }
+
+    var imageRef: ImageRef {
+        guard let image, !image.isEmpty else { return ImageRef(repo: "—", full: "", tag: "") }
+        let withoutDigest = image.split(separator: "@").first.map(String.init) ?? image
+        let slash = withoutDigest.lastIndex(of: "/")
+        let colon = withoutDigest.lastIndex(of: ":")
+        // Un deux-points avant la dernière barre est un port de registre
+        // (`localhost:5000/app`), pas un tag.
+        let tagged: Bool = {
+            guard let colon else { return false }
+            guard let slash else { return true }
+            return colon > slash
+        }()
+        let full = tagged ? String(withoutDigest[..<colon!]) : withoutDigest
+        return ImageRef(repo: full.split(separator: "/").last.map(String.init) ?? full,
+                        full: full,
+                        tag: tagged ? String(withoutDigest[withoutDigest.index(after: colon!)...]) : "")
+    }
 
     /// Image sans son registre ni son digest : `ghcr.io/org/app:1.2@sha…` → `app:1.2`.
     var shortImage: String? {
         guard let image else { return nil }
         let withoutDigest = image.split(separator: "@").first.map(String.init) ?? image
         return withoutDigest.split(separator: "/").last.map(String.init) ?? withoutDigest
+    }
+
+    /// Une image sur `:latest` (ou sans tag) ne dit pas ce qui tourne : seul un
+    /// `pull` tranche. C'est le signal à remonter sur la ligne.
+    ///
+    /// Un invité Proxmox n'a pas d'image Docker — le champ porte son nœud — et
+    /// ne doit donc pas gonfler le compteur des images flottantes.
+    var usesFloatingTag: Bool {
+        guard isDocker else { return false }
+        let tag = imageRef.tag
+        return tag.isEmpty || tag == "latest"
     }
 
     /// Ports publiés, dédoublonnés et lisibles : `8080→80/tcp`.
@@ -79,8 +139,13 @@ struct Container: Codable, Identifiable, Hashable, Sendable {
     }
 
     /// Actions acceptées par l'API pour ce conteneur, selon son état.
+    ///
+    /// Un conteneur suspendu n'est ni en marche ni arrêté : sans la branche
+    /// `paused`, `unpause` n'était jamais atteignable et un conteneur suspendu
+    /// ne pouvait plus être repris depuis l'app.
     var availableActions: [ContainerAction] {
-        isRunning ? [.restart, .stop, .pause] : [.start, .remove]
+        if isPaused { return [.unpause, .stop, .remove] }
+        return isRunning ? [.restart, .stop, .pause] : [.start, .remove]
     }
 }
 

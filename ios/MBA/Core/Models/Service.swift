@@ -82,6 +82,71 @@ struct WebService: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+/// Brouillon de sonde, prêt à partir en `POST /services` ou `PATCH /services/{id}`.
+///
+/// Le corps est assemblé en `[String: JSONValue]` : un champ vidé doit partir à
+/// `null` pour effacer un groupe, un contenu attendu ou une machine, là où un
+/// `Encodable` dont les `nil` disparaissent enverrait « ne touche pas ».
+struct ServiceDraft: Sendable, Equatable {
+    var name: String = ""
+    var url: String = ""
+    var groupName: String = ""
+    var hostID: Int?
+    var method: String = "GET"
+    var expectStatus: Int = 200
+    var expectBody: String = ""
+    var intervalSeconds: Int = 30
+    var enabled: Bool = true
+
+    init() {}
+
+    init(_ service: WebService) {
+        name = service.name
+        url = service.url
+        groupName = service.groupName ?? ""
+        hostID = service.hostID
+        method = service.method
+        expectStatus = service.expectStatus
+        expectBody = service.expectBody ?? ""
+        intervalSeconds = service.intervalSeconds
+        enabled = service.enabled
+    }
+
+    static let methods = ["GET", "HEAD", "POST", "PUT", "OPTIONS"]
+
+    var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var trimmedURL: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// Une URL sans schéma n'est pas une sonde : le serveur refuserait la
+    /// création sur un 422 et l'erreur serait illisible.
+    var urlIsValid: Bool {
+        guard let components = URLComponents(string: trimmedURL),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return false }
+        return !(components.host ?? "").isEmpty
+    }
+
+    var isValid: Bool {
+        !trimmedName.isEmpty && urlIsValid && (5...3600).contains(intervalSeconds)
+    }
+
+    var payload: [String: JSONValue] {
+        let body = expectBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let group = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [
+            "name": .string(trimmedName),
+            "url": .string(trimmedURL),
+            "host_id": hostID.map { JSONValue.number(Double($0)) } ?? JSONValue.null,
+            "method": .string(method),
+            "expect_status": .number(Double(expectStatus)),
+            "expect_body": body.isEmpty ? .null : .string(body),
+            "interval_s": .number(Double(intervalSeconds)),
+            "group_name": group.isEmpty ? .null : .string(group),
+            "enabled": .bool(enabled),
+        ]
+    }
+}
+
 struct ServiceHistory: Codable, Sendable {
     var points: [Point]
     var incidents: [Incident]

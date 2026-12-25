@@ -61,6 +61,24 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Réglages du serveur") {
+                NavigationLink {
+                    NotificationsView()
+                } label: {
+                    Label("Notifications", systemImage: "bell.badge")
+                }
+                NavigationLink {
+                    DisplaySettingsView()
+                } label: {
+                    Label("Affichage", systemImage: "textformat.size")
+                }
+                NavigationLink {
+                    CredentialsView()
+                } label: {
+                    Label("Identifiants", systemImage: "key")
+                }
+            }
+
             Section {
                 NavigationLink {
                     AboutView()
@@ -161,11 +179,22 @@ private struct ChangePasswordView: View {
 }
 
 private struct AboutView: View {
+    @Environment(SessionStore.self) private var session
+
+    @State private var health: Loadable<ServerHealth> = .idle
+
     private var version: String {
         let bundle = Bundle.main
         let short = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         let build = bundle.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "\(short) (\(build))"
+    }
+
+    /// La documentation interactive est servie par l'API elle-même, à côté de
+    /// `/health` : le lien mène donc au serveur de l'utilisateur, pas à un site.
+    private var docsURL: URL? {
+        guard let base = session.activeProfile?.baseURL else { return nil }
+        return URL(string: base + "/docs")
     }
 
     var body: some View {
@@ -188,8 +217,65 @@ private struct AboutView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+
+            Section {
+                switch health {
+                case .idle, .loading:
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Interrogation du serveur…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                case .failed(let error):
+                    InlineErrorBanner(error: error) { Task { await loadHealth() } }
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                case .loaded(let value):
+                    LabeledContent("État") {
+                        StatusBadge(text: value.status,
+                                    color: value.isHealthy ? Palette.ok : Palette.warn)
+                    }
+                    LabeledContent("Base de données") {
+                        StatusBadge(text: value.database ? "joignable" : "injoignable",
+                                    color: value.database ? Palette.ok : Palette.danger)
+                    }
+                    LabeledContent("Collecteurs actifs", value: "\(value.workers)")
+                }
+            } header: {
+                Text("Serveur")
+            } footer: {
+                if let profile = session.activeProfile {
+                    Text(profile.baseURL)
+                        .font(.caption2)
+                }
+            }
+
+            if let docsURL {
+                Section {
+                    Link(destination: docsURL) {
+                        Label("Documentation de l'API (/docs)", systemImage: "book")
+                    }
+                } footer: {
+                    Text("La documentation interactive est servie par ton serveur : elle n'est joignable que si l'app l'est aussi.")
+                }
+            }
         }
         .navigationTitle("À propos")
         .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await loadHealth() }
+        .task { await loadHealth() }
+    }
+
+    private func loadHealth() async {
+        guard let client = session.client else { return }
+        health.begin()
+        do {
+            health = .loaded(try await client.get("/health"))
+        } catch let error as APIError {
+            if !error.isCancellation { health = .failed(error) }
+        } catch {
+            health = .failed(APIError.transport(error))
+        }
     }
 }

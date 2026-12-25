@@ -9,6 +9,19 @@ struct ProxmoxView: View {
     @Environment(SessionStore.self) private var session
 
     @State private var state: Loadable<[PVECluster]> = .idle
+    /// Candidats à l'adoption : des hôtes déjà supervisés en SSH dont
+    /// l'inventaire a reconnu `/etc/pve`. Ils ne servent que tant qu'aucun
+    /// hyperviseur n'est déclaré.
+    @State private var candidates: Loadable<[PVECandidate]> = .idle
+    @State private var credentials: [Credential] = []
+    @State private var credentialID: Int?
+    @State private var runner = ActionRunner()
+
+    /// Un hôte bascule en type « proxmox » avec un jeton d'API : le collecteur
+    /// SSH générique ne sait pas piloter de VM.
+    private var tokenCredentials: [Credential] {
+        credentials.filter { $0.kind == .apiToken || $0.kind == .token }
+    }
 
     var body: some View {
         List {
@@ -22,10 +35,11 @@ struct ProxmoxView: View {
                     Section {
                         EmptyState(
                             title: "Aucun hyperviseur",
-                            message: "Enregistre un hôte de type Proxmox depuis la console web — avec un jeton d'API sur le port 8006 — pour piloter ses VM et ses conteneurs.",
+                            message: "Enregistre un hôte de type Proxmox — avec un jeton d'API sur le port 8006 — pour piloter ses VM et ses conteneurs. Si un nœud PVE est déjà supervisé en SSH, il apparaît ci-dessous.",
                             symbol: "square.stack.3d.up")
                             .listRowBackground(Color.clear)
                     }
+                    candidateSection
                 } else {
                     Section {
                         ForEach(clusters) { cluster in
@@ -56,7 +70,70 @@ struct ProxmoxView: View {
         .navigationDestination(for: PVEGuestRoute.self) { route in
             PVEGuestView(route: route)
         }
+        .actionResult(runner)
     }
+
+    // MARK: - Adoption
+
+    @ViewBuilder
+    private var candidateSection: some View {
+        switch candidates {
+        case .loaded(let found) where !found.isEmpty:
+            Section {
+                if tokenCredentials.isEmpty {
+                    Label("Aucun jeton d'API Proxmox dans le coffre : crée-le dans Réglages → Identifiants, sinon la collecte s'arrêtera dès la bascule.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(Palette.warn)
+                } else {
+                    Picker("Jeton d'API", selection: $credentialID) {
+                        ForEach(tokenCredentials) { credential in
+                            Text(credential.name).tag(Optional(credential.id))
+                        }
+                    }
+                }
+
+                ForEach(found) { candidate in
+                    CandidateRow(candidate: candidate) {
+                        guard let credentialID else { return }
+                        adopt(candidate, credentialID: credentialID)
+                    }
+                    .disabled(credentialID == nil)
+                }
+            } header: {
+                Text("Nœuds Proxmox détectés")
+            } footer: {
+                Text("Ces machines sont supervisées en SSH mais portent /etc/pve. Les basculer en type « Proxmox » ouvre l'administration de leurs VM et conteneurs.")
+            }
+        case .failed(let error):
+            Section {
+                InlineErrorBanner(error: error) { Task { await loadCandidates() } }
+            }
+            .listRowBackground(Color.clear)
+        default:
+            EmptyView()
+        }
+    }
+
+    private func adopt(_ candidate: PVECandidate, credentialID: Int) {
+        runner.confirm(
+            "Basculer \(candidate.name) en Proxmox ?",
+            message: "L'hôte quitte le collecteur SSH générique pour l'API Proxmox (port 8006). Le jeton choisi servira à administrer ses VM et ses conteneurs ; l'inventaire SSH de cette machine cesse d'être collecté.",
+            confirmLabel: "Basculer",
+            isDestructive: false
+        ) { [client = session.client] in
+            guard let client else { return nil }
+            let _: JSONValue = try await client.patch(
+                "/hosts/\(candidate.id)",
+                body: HostPatchBody(kind: .proxmox, port: 8006, credentialID: credentialID))
+            return "\(candidate.name) est désormais géré comme hyperviseur."
+        }
+        // Le collecteur ne remonte son premier inventaire qu'au cycle suivant :
+        // la liste se remplit d'elle-même une seconde ou deux plus tard.
+        Task { await reloadSoon() }
+    }
+
+    // MARK: - Réseau
 
     private func load() async {
         guard let client = session.client else { return }
@@ -69,6 +146,68 @@ struct ProxmoxView: View {
         } catch {
             state = .failed(APIError.transport(error))
         }
+        if state.value?.isEmpty == true { await loadCandidates() }
+    }
+
+    private func loadCandidates() async {
+        guard let client = session.client else { return }
+        candidates.begin()
+        do {
+            let found: [PVECandidate] = try await client.get("/proxmox/candidates")
+            candidates = .loaded(found)
+            if !found.isEmpty { await loadCredentials() }
+        } catch let error as APIError {
+            if error.kind == .unauthorized { session.handleUnauthorized() }
+            if !error.isCancellation { candidates = .failed(error) }
+        } catch {
+            candidates = .failed(APIError.transport(error))
+        }
+    }
+
+    private func loadCredentials() async {
+        guard let client = session.client else { return }
+        let all: [Credential] = (try? await client.get("/credentials")) ?? credentials
+        credentials = all
+        if credentialID == nil { credentialID = tokenCredentials.first?.id }
+    }
+
+    /// Après la bascule : le temps que le collecteur relise l'hyperviseur.
+    private func reloadSoon() async {
+        try? await Task.sleep(for: .seconds(2))
+        await load()
+    }
+}
+
+/// Un candidat à l'adoption : ce que le collecteur a reconnu, et le bouton qui
+/// le fait changer de nature.
+private struct CandidateRow: View {
+    let candidate: PVECandidate
+    let onAdopt: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "server.rack")
+                .foregroundStyle(.tint)
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(candidate.name)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Text([candidate.address, candidate.version]
+                    .compactMap { $0 }
+                    .joined(separator: " · "))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 6)
+            Button("Basculer", action: onAdopt)
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .padding(.vertical, 2)
     }
 }
 
@@ -136,6 +275,7 @@ struct PVEClusterView: View {
     @State private var tasks: [PVETask] = []
     @State private var tab: PVETab = .guests
     @State private var search = ""
+    @State private var filter: PVEGuestFilter = .all
     @State private var runner = ActionRunner()
 
     var body: some View {
@@ -200,13 +340,14 @@ struct PVEClusterView: View {
 
     @ViewBuilder
     private func guestsTab(_ inventory: PVEInventory) -> some View {
-        let visible = inventory.guests.filter { $0.matches(normalizedSearch) }
+        filterBar(inventory)
+        let visible = inventory.guests.filter { filter.matches($0) && $0.matches(normalizedSearch) }
         if visible.isEmpty {
             Section {
                 EmptyState(title: inventory.guests.isEmpty ? "Aucun invité" : "Aucun résultat",
                            message: inventory.guests.isEmpty
                                ? "Cet hyperviseur n'héberge aucune VM ni conteneur, ou le flux n'a pas encore remonté son inventaire."
-                               : "Aucun invité ne correspond à « \(search) ».",
+                               : "Aucun invité ne correspond à ce filtre.",
                            symbol: "desktopcomputer")
                     .listRowBackground(Color.clear)
             }
@@ -240,6 +381,25 @@ struct PVEClusterView: View {
                 }
             }
         }
+    }
+
+    /// Filtres d'état et de type, avec leurs compteurs : sur un cluster chargé,
+    /// « les VM arrêtées » est la question la plus fréquente.
+    private func filterBar(_ inventory: PVEInventory) -> some View {
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(PVEGuestFilter.allCases) { option in
+                        PVEFilterChip(label: option.label(inventory.summary),
+                                      isSelected: filter == option) {
+                            filter = option
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .listRowBackground(Color.clear)
     }
 
     // MARK: - Nœuds
@@ -405,6 +565,55 @@ enum PVETab: String, CaseIterable, Identifiable {
         case .storages: "Stockages"
         case .tasks: "Tâches"
         }
+    }
+}
+
+/// Filtre de la liste des invités : l'état et le type, avec le compteur du
+/// cluster pour chacun — « Arrêtés 12 » se lit sans avoir à compter la liste.
+enum PVEGuestFilter: String, CaseIterable, Identifiable {
+    case all, running, stopped, qemu, lxc
+
+    var id: String { rawValue }
+
+    func label(_ summary: PVEInventory.Summary) -> String {
+        switch self {
+        case .all: "Tous \(summary.total)"
+        case .running: "Actifs \(summary.running)"
+        case .stopped: "Arrêtés \(max(0, summary.total - summary.running))"
+        case .qemu: "VM \(summary.qemu)"
+        case .lxc: "LXC \(summary.lxc)"
+        }
+    }
+
+    func matches(_ guest: PVEGuest) -> Bool {
+        switch self {
+        case .all: true
+        case .running: guest.isRunning
+        case .stopped: !guest.isRunning
+        case .qemu: guest.type == .qemu
+        case .lxc: guest.type == .lxc
+        }
+    }
+}
+
+/// Pastille de filtre : le libellé porte le compteur, la couleur ne fait que
+/// confirmer la sélection.
+struct PVEFilterChip: View {
+    let label: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(label)
+                .font(.caption.weight(isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(isSelected ? Color.accentColor.opacity(0.15) : Color(.secondarySystemBackground),
+                            in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 

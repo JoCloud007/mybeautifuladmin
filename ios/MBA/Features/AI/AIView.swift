@@ -12,6 +12,9 @@ struct AIView: View {
 
     @State private var state: Loadable<AIOverview> = .idle
     @State private var search = ""
+    @State private var runner = ActionRunner()
+    @State private var isAdding = false
+    @State private var editing: AIEndpoint?
 
     var body: some View {
         List {
@@ -25,8 +28,10 @@ struct AIView: View {
                     Section {
                         EmptyState(
                             title: "Aucun serveur d'inférence",
-                            message: "Rattache un serveur Ollama ou une API compatible OpenAI (vLLM) pour suivre ses modèles depuis MBA, et dialoguer avec eux.\n\nL'ajout se fait depuis la console web.",
-                            symbol: "brain")
+                            message: "Rattache un serveur Ollama ou une API compatible OpenAI (vLLM) pour suivre ses modèles depuis MBA, en télécharger, et dialoguer avec eux.\n\nLe serveur d'inférence est testé avant d'être enregistré : une adresse injoignable est refusée tout de suite.",
+                            symbol: "brain",
+                            actionTitle: "Ajouter un serveur",
+                            action: { isAdding = true })
                             .listRowBackground(Color.clear)
                     }
                 } else {
@@ -48,9 +53,21 @@ struct AIView: View {
         .searchable(text: $search, prompt: "Serveur, modèle")
         .refreshable { await load() }
         .task { await load() }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Nouveau serveur", systemImage: "plus") { isAdding = true }
+            }
+        }
+        .sheet(isPresented: $isAdding) {
+            EndpointEditorView(endpoint: nil) { await load() }
+        }
+        .sheet(item: $editing) { endpoint in
+            EndpointEditorView(endpoint: endpoint) { await load() }
+        }
         .navigationDestination(for: AIEndpoint.self) { endpoint in
             EndpointDetailView(endpoint: endpoint, onChange: { await load() })
         }
+        .actionResult(runner)
     }
 
     // MARK: - Synthèse
@@ -88,6 +105,15 @@ struct AIView: View {
                     NavigationLink(value: endpoint) {
                         EndpointRow(endpoint: endpoint)
                     }
+                    .swipeActions(edge: .trailing) {
+                        Button("Supprimer", systemImage: "trash", role: .destructive) {
+                            confirmDelete(endpoint)
+                        }
+                        Button("Modifier", systemImage: "pencil") {
+                            editing = endpoint
+                        }
+                        .tint(Palette.warn)
+                    }
                 }
             }
         }
@@ -110,6 +136,27 @@ struct AIView: View {
             } footer: {
                 Text("La VRAM est la ressource qui décide de ce qu'on peut faire tourner : un modèle qui n'y tient pas déborde sur le processeur et devient très lent.")
             }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func confirmDelete(_ endpoint: AIEndpoint) {
+        let loaded = endpoint.loaded.count
+        runner.confirm(
+            "Supprimer « \(endpoint.name) » ?",
+            message: loaded > 0
+                ? "Le serveur sort de MBA avec ses modèles résidents (\(Format.plural(loaded, "modèle")) chargé\(loaded > 1 ? "s" : "")). Rien n'est arrêté sur la machine : l'inférence continue d'elle-même."
+                : "Le serveur sort de MBA. Rien n'est arrêté sur la machine : l'inférence continue d'elle-même.",
+            confirmLabel: "Supprimer"
+        ) { [client = session.client] in
+            guard let client else { return nil }
+            try await client.delete("/ai/endpoints/\(endpoint.id)")
+            return "Serveur supprimé."
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            await load()
         }
     }
 
@@ -196,7 +243,10 @@ private struct EndpointRow: View {
 private struct AcceleratorCard: View {
     let accelerator: Accelerator
 
+    @Environment(LiveStore.self) private var live
+
     var body: some View {
+        let _ = live.tick
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(accelerator.label)
@@ -222,12 +272,32 @@ private struct AcceleratorCard: View {
                     if let clock = accelerator.sclk, clock > 0 {
                         Label(Format.frequency(clock), systemImage: "speedometer")
                     }
+                    if let memoryClock = accelerator.mclk, memoryClock > 0 {
+                        // La fréquence mémoire explique une bande passante qui
+                        // s'effondre alors que le calcul ne force pas.
+                        Label(Format.frequency(memoryClock), systemImage: "memorychip")
+                    }
                     if let fan = accelerator.fan, fan > 0 {
                         Label(Format.rpm(fan), systemImage: "fan")
                     }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            }
+
+            // L'enveloppe de puissance : quand la carte y touche, ce n'est plus
+            // le calcul qui limite, c'est le budget électrique.
+            if let share = accelerator.powerShare, let label = accelerator.powerLabel {
+                MetricBar(title: "Enveloppe de puissance", value: share, detail: label)
+            }
+
+            if let hostID = accelerator.hostID {
+                let points = live.series("gpu.busy", for: hostID)?.points ?? []
+                if points.count > 1 {
+                    Sparkline(points: points, tint: Color.accentColor)
+                        .frame(height: 42)
+                        .accessibilityLabel("Occupation récente de la carte")
+                }
             }
 
             // Sur mémoire unifiée, la VRAM sort de la RAM système : afficher le
@@ -254,6 +324,8 @@ private struct EndpointDetailView: View {
     @State private var runner = ActionRunner()
     @State private var search = ""
     @State private var chatModel: String?
+    @State private var isPulling = false
+    @State private var isEditing = false
 
     var body: some View {
         List {
@@ -280,6 +352,10 @@ private struct EndpointDetailView: View {
                     .font(.caption.monospaced())
             }
             .listRowBackground(Color.clear)
+
+            if let hostID = endpoint.hostID {
+                HostVitalsSection(hostID: hostID, name: endpoint.hostName)
+            }
 
             if !endpoint.loaded.isEmpty {
                 Section {
@@ -315,12 +391,19 @@ private struct EndpointDetailView: View {
                     ForEach(visible) { model in
                         ModelRow(model: model, isLoaded: endpoint.isLoaded(model))
                             .contentShape(.rect)
-                            .onTapGesture { chatModel = model.name }
+                            .onTapGesture {
+                                // Le dialogue n'existe que sur les serveurs qui
+                                // l'annoncent : sur une API sans chat, toucher
+                                // la ligne ne doit rien ouvrir.
+                                if endpoint.can("chat") { chatModel = model.name }
+                            }
                             .swipeActions(edge: .leading) {
-                                Button("Discuter", systemImage: "bubble.left.and.bubble.right") {
-                                    chatModel = model.name
+                                if endpoint.can("chat") {
+                                    Button("Discuter", systemImage: "bubble.left.and.bubble.right") {
+                                        chatModel = model.name
+                                    }
+                                    .tint(.accentColor)
                                 }
-                                .tint(.accentColor)
                             }
                             .swipeActions(edge: .trailing) {
                                 if endpoint.can("delete") {
@@ -337,11 +420,51 @@ private struct EndpointDetailView: View {
         .navigationTitle(endpoint.name)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "Modèle")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("Modifier le serveur", systemImage: "pencil") { isEditing = true }
+                    if endpoint.can("pull") {
+                        Button("Télécharger un modèle", systemImage: "arrow.down.circle") {
+                            isPulling = true
+                        }
+                    }
+                    Divider()
+                    Button("Supprimer le serveur", systemImage: "trash", role: .destructive) {
+                        confirmDeleteEndpoint()
+                    }
+                } label: {
+                    Label("Actions", systemImage: "ellipsis.circle")
+                }
+            }
+        }
         .sheet(item: Binding(get: { chatModel.map(ChatTarget.init) },
                              set: { chatModel = $0?.model })) { target in
             ChatView(endpoint: endpoint, model: target.model)
         }
+        .sheet(isPresented: $isEditing) {
+            EndpointEditorView(endpoint: endpoint) { await onChange() }
+        }
+        .sheet(isPresented: $isPulling) {
+            ModelPullView(endpoint: endpoint) { await onChange() }
+        }
         .actionResult(runner)
+    }
+
+    private func confirmDeleteEndpoint() {
+        runner.confirm(
+            "Supprimer « \(endpoint.name) » ?",
+            message: "Le serveur sort de MBA. Rien n'est arrêté sur la machine : un serveur d'inférence continue de tourner pour les autres clients.",
+            confirmLabel: "Supprimer"
+        ) { [client = session.client, id = endpoint.id] in
+            guard let client else { return nil }
+            try await client.delete("/ai/endpoints/\(id)")
+            return "Serveur supprimé."
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            await onChange()
+        }
     }
 
     private var normalizedSearch: String {
@@ -431,6 +554,106 @@ private struct LoadedRow: View {
     }
 }
 
+// MARK: - Santé de la machine qui sert les modèles
+
+/// L'inférence est autant limitée par le CPU, la RAM et le disque que par la
+/// carte : cette section lit le flux temps réel de la machine supervisée, sans
+/// requête supplémentaire.
+private struct HostVitalsSection: View {
+    let hostID: Int
+    let name: String?
+
+    @Environment(LiveStore.self) private var live
+
+    var body: some View {
+        let _ = live.tick
+        let sample = live.sample(for: hostID)
+        let meta = sample["meta"]?.objectValue ?? [:]
+        let filesystems = sample["filesystems"]?.arrayValue ?? []
+        let hasData = sample["cpu.usage"] != nil
+
+        Section {
+            if !hasData {
+                Text("Aucune métrique système : relie cet endpoint à une machine supervisée en SSH pour suivre processeur, mémoire et disque pendant l'inférence.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 16) {
+                        MetricRing(value: sample.double("cpu.usage"), label: "Processeur",
+                                   caption: meta.int("cpu_count").map { "\($0) cœurs" })
+                        MetricRing(value: sample.double("mem.percent"), label: "Mémoire",
+                                   caption: sample.double("mem.total").map { Format.bytes($0) })
+                        MetricRing(value: sample.double("disk.percent"), label: "Stockage",
+                                   caption: sample.double("disk.total").map { Format.bytes($0) })
+                        if let swap = sample.double("swap.percent") {
+                            MetricRing(value: swap, label: "Swap", warnAt: 40, criticalAt: 70)
+                        }
+                    }
+
+                    HStack(spacing: 18) {
+                        if let temperature = sample.double("temp.cpu") {
+                            Label(Format.temperature(temperature), systemImage: "thermometer.medium")
+                                .font(.caption)
+                                .foregroundStyle(Palette.severity(temperature, warn: 70, critical: 85))
+                        }
+                        if let load1 = sample.double("load.1") {
+                            Label("charge \(Format.number(load1, digits: 2)) / "
+                                  + "\(Format.number(sample.double("load.5"), digits: 2)) / "
+                                  + "\(Format.number(sample.double("load.15"), digits: 2))",
+                                  systemImage: "gauge.with.dots.needle.67percent")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let uptime = sample.double("uptime") {
+                            Label(Format.duration(uptime), systemImage: "clock")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        MetricChart(title: "Processeur", unit: "%",
+                                    formatter: { Format.number($0, digits: 0) + " %" },
+                                    series: [("Utilisateur", live.series("cpu.user", for: hostID)?.points ?? [], Palette.ok),
+                                             ("Système", live.series("cpu.system", for: hostID)?.points ?? [], Palette.warn)])
+                        MetricChart(title: "Mémoire", unit: "%",
+                                    formatter: { Format.number($0, digits: 0) + " %" },
+                                    series: [("RAM", live.series("mem.percent", for: hostID)?.points ?? [], Color.accentColor)])
+                        MetricChart(title: "Disque (chargement des modèles)",
+                                    formatter: { Format.bitrate($0) },
+                                    series: [("Lecture", live.series("disk.read", for: hostID)?.points ?? [], Palette.ok),
+                                             ("Écriture", live.series("disk.write", for: hostID)?.points ?? [], Palette.danger)])
+                    }
+
+                    if !filesystems.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(filesystems.prefix(4).enumerated()), id: \.offset) { entry in
+                                let filesystem = entry.element
+                                MetricBar(title: filesystem["mount"]?.stringValue ?? "—",
+                                          value: filesystem["percent"]?.doubleValue,
+                                          detail: "\(Format.bytes(filesystem["available"]?.doubleValue)) libres")
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        } header: {
+            HStack(spacing: 6) {
+                Text("Machine hôte\(name.map { " · \($0)" } ?? "")")
+                Spacer(minLength: 6)
+                if let os = meta.string("os") {
+                    TagChip(text: os)
+                }
+            }
+        } footer: {
+            Text("Les courbes viennent du flux temps réel, comme sur la fiche de la machine : rien n'est redemandé au serveur.")
+        }
+    }
+}
+
 private struct ModelRow: View {
     let model: AIModel
     let isLoaded: Bool
@@ -447,11 +670,20 @@ private struct ModelRow: View {
                     .font(.subheadline)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if !model.signature.isEmpty {
-                    Text(model.signature)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                // Trois colonnes plutôt qu'une phrase : ce qui distingue deux
+                // modèles, c'est la famille, la taille et la quantification —
+                // et elles s'alignent d'une ligne à l'autre.
+                HStack(spacing: 6) {
+                    Text(model.family ?? "—")
+                        .frame(minWidth: 58, alignment: .leading)
+                    Text(model.parameters ?? "—")
+                        .frame(minWidth: 34, alignment: .leading)
+                    Text(model.quantization ?? "—")
+                        .frame(minWidth: 56, alignment: .leading)
                 }
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
 
             Spacer(minLength: 4)

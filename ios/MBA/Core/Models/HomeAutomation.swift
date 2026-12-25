@@ -45,6 +45,24 @@ struct HomeHub: Decodable, Identifiable, Hashable, Sendable {
     var version: String? { host.meta.string("version") }
     var location: String? { host.meta.string("location") }
 
+    /// L'interface web de l'instance. Une URL explicite l'emporte : c'est
+    /// souvent un reverse proxy ou un sous-chemin que ni l'adresse ni le port
+    /// ne décrivent.
+    var interfaceURL: URL? {
+        if let explicit = host.meta.string("url"), !explicit.isEmpty,
+           let url = URL(string: explicit) { return url }
+        let scheme = (host.meta.bool("secure") ?? false) ? "https" : "http"
+        let port = host.port ?? HostKind.homeassistant.defaultPort
+        return URL(string: "\(scheme)://\(host.address):\(port)")
+    }
+
+    /// L'adresse affichée : celle de l'interface, sans le chemin.
+    var endpoint: String {
+        let scheme = (host.meta.bool("secure") ?? false) ? "https" : "http"
+        let port = host.port ?? HostKind.homeassistant.defaultPort
+        return "\(scheme)://\(host.address):\(port)"
+    }
+
     /// Les domaines présents, du plus fourni au moins fourni — l'ordre dans
     /// lequel ils intéressent, plutôt que l'ordre alphabétique des clés.
     func domains(labels: [String: String]) -> [String] {
@@ -261,6 +279,40 @@ struct HomeCommand: Identifiable, Hashable, Sendable {
     var isSensitive: Bool = false
 
     var id: String { service }
+}
+
+/// Corps de `POST /home` : l'instance telle que le formulaire la déclare.
+///
+/// Le serveur teste l'URL et le jeton avant d'enregistrer : un hub muet dans la
+/// liste n'aide personne.
+struct HomeHubBody: Encodable, Sendable {
+    var name: String
+    var address: String
+    var port: Int
+    var credentialID: Int
+    var secure: Bool
+    var url: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, address, port, secure, url
+        case credentialID = "credential_id"
+    }
+}
+
+/// Réponse de `POST /home/{id}/test`.
+struct HomeTestResult: Decodable, Sendable {
+    var ok: Bool
+    var detail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, detail
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+    }
 }
 
 /// Corps de `POST /home/{id}/call`.

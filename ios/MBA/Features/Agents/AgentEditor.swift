@@ -1,19 +1,24 @@
 import SwiftUI
 
-/// Création d'un agent.
+/// Création ou modification d'un agent.
 ///
 /// Le formulaire suit l'ordre des décisions : qui pense (serveur et modèle), au
-/// nom de quoi (rôle), sur quoi (périmètre), et jusqu'où il a le droit d'aller.
-/// L'aperçu, en bas, montre ce que l'agent verrait — c'est la seule façon de
-/// vérifier qu'un périmètre désigne bien ce qu'on croit avant de le lancer.
+/// nom de quoi (rôle et invite), sur quoi (périmètre), et jusqu'où il a le
+/// droit d'aller. L'aperçu, en bas, montre ce que l'agent verrait — c'est la
+/// seule façon de vérifier qu'un périmètre désigne bien ce qu'on croit avant de
+/// le lancer.
 struct AgentEditor: View {
     let catalog: AgentCatalog
-    let onSave: (AgentPayload) async throws -> Void
+    /// L'agent à modifier ; `nil` pour une création.
+    var agent: Agent?
+    let onSaved: () async -> Void
 
     @Environment(SessionStore.self) private var session
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
+    @State private var summary = ""
+    @State private var systemPrompt = ""
     @State private var endpointID: Int?
     @State private var model = ""
     @State private var role = ""
@@ -23,11 +28,17 @@ struct AgentEditor: View {
     @State private var allowedActions: Set<String> = []
     @State private var maxActions = 3
     @State private var cron = ""
+    @State private var enabled = true
+
+    @State private var hosts: [Host] = []
+    @State private var tags: [String] = []
 
     @State private var preview: AgentPreview?
     @State private var previewError: APIError?
     @State private var isSaving = false
     @State private var saveError: APIError?
+
+    private var isEditing: Bool { agent != nil }
 
     private var endpoint: AgentEndpoint? {
         catalog.endpoints.first { $0.id == endpointID }
@@ -38,34 +49,22 @@ struct AgentEditor: View {
             Form {
                 Section {
                     TextField("Nom", text: $name)
-
-                    Picker("Serveur", selection: $endpointID) {
-                        Text("Choisir…").tag(Int?.none)
-                        ForEach(catalog.endpoints) { endpoint in
-                            Text(endpoint.isOnline ? endpoint.name : "\(endpoint.name) (muet)")
-                                .tag(Int?.some(endpoint.id))
-                        }
-                    }
-
-                    if let endpoint {
-                        if endpoint.models.isEmpty {
-                            // Le catalogue lit les modèles sur le flux temps
-                            // réel : tant qu'il n'a rien relevé, la liste est
-                            // vide alors que le serveur en héberge. On laisse
-                            // donc saisir le nom à la main plutôt que de
-                            // bloquer le formulaire.
-                            TextField("Modèle (ex. llama3.1:8b)", text: $model)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.callout.monospaced())
-                        } else {
-                            Picker("Modèle", selection: $model) {
-                                ForEach(endpoint.models, id: \.self) { Text($0).tag($0) }
-                            }
-                        }
-                    }
+                    TextField("Description (une phrase)", text: $summary, axis: .vertical)
+                        .lineLimit(1...3)
                 } header: {
                     Text("Agent")
+                }
+
+                availableModelsSection
+
+                Section {
+                    TextField("Modèle", text: $model)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.callout.monospaced())
+                        .disabled(endpointID == nil)
+                } header: {
+                    Text("Modèle")
                 } footer: {
                     if endpoint?.models.isEmpty == true {
                         Text("Ce serveur n'a pas encore annoncé ses modèles. Saisis le nom exact tel qu'il apparaît dans la section « IA & accélérateurs ».")
@@ -78,11 +77,16 @@ struct AgentEditor: View {
                             Text(entry.role.label).tag(entry.key)
                         }
                     }
+                    TextField("Invite système (facultative)", text: $systemPrompt, axis: .vertical)
+                        .lineLimit(3...8)
+                        .font(.callout.monospaced())
                 } header: {
                     Text("Mission")
                 } footer: {
-                    if let description = catalog.roles[role]?.description {
-                        Text(description)
+                    if systemPrompt.isEmpty, let description = catalog.roles[role]?.description {
+                        Text("Sans invite personnalisée, l'agent utilise celle du rôle : \(description)")
+                    } else {
+                        Text("L'invite système remplace celle du rôle. Elle dit au modèle ce qu'il cherche et comment il doit conclure.")
                     }
                 }
 
@@ -97,6 +101,8 @@ struct AgentEditor: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.callout.monospaced())
+                    cronPresets
+                    Toggle("Agent actif", isOn: $enabled)
                 } header: {
                     Text("Garde-fous")
                 } footer: {
@@ -107,27 +113,43 @@ struct AgentEditor: View {
 
                 if let saveError {
                     Section {
-                        Text(saveError.message)
-                            .font(.footnote)
-                            .foregroundStyle(Palette.danger)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(saveError.message)
+                                .font(.footnote)
+                                .foregroundStyle(Palette.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let hint = saveError.hint {
+                                Text(hint)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                     }
                 }
             }
-            .navigationTitle("Agent")
+            .navigationTitle(isEditing ? "Modifier l'agent" : "Agent")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Annuler") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Créer") { Task { await save() } }
+                    Button(isEditing ? "Enregistrer" : "Créer") { Task { await save() } }
                         .disabled(!isValid || isSaving)
                 }
             }
             .onAppear(perform: prefill)
-            .onChange(of: role) { _, newRole in
+            .task {
+                await loadHosts()
+                await loadTags()
+            }
+            .onChange(of: role) { oldRole, newRole in
                 // Changer de rôle réaligne les actions sur celles que ce rôle
-                // prévoit : c'est tout l'intérêt d'un préréglage.
+                // prévoit : c'est tout l'intérêt d'un préréglage. Le premier
+                // passage (role vide → rôle de l'agent) vient du préremplissage :
+                // il ne doit pas écraser les actions déjà enregistrées.
+                guard !oldRole.isEmpty else { return }
                 if let actions = catalog.roles[newRole]?.actions {
                     allowedActions = Set(actions)
                 }
@@ -138,6 +160,50 @@ struct AgentEditor: View {
                 }
             }
             .task(id: previewKey) { await loadPreview() }
+        }
+    }
+
+    // MARK: - Modèles disponibles
+
+    /// Ce que les serveurs du parc savent servir, en un coup d'œil : un modèle
+    /// absent de cette liste ne pourra jamais répondre à l'agent.
+    private var availableModelsSection: some View {
+        Section {
+            Picker("Serveur", selection: $endpointID) {
+                Text("Choisir…").tag(Int?.none)
+                ForEach(catalog.endpoints) { endpoint in
+                    Text(endpoint.isOnline ? endpoint.name : "\(endpoint.name) (muet)")
+                        .tag(Int?.some(endpoint.id))
+                }
+            }
+            if let endpoint {
+                if endpoint.models.isEmpty {
+                    Text("Ce serveur n'annonce aucun modèle pour l'instant.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(endpoint.models, id: \.self) { name in
+                        Button {
+                            model = name
+                        } label: {
+                            HStack {
+                                Text(name)
+                                    .font(.callout.monospaced())
+                                Spacer(minLength: 4)
+                                if model == name {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(.tint)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        } header: {
+            Text("Modèles disponibles")
+        } footer: {
+            Text("Un agent ne peut utiliser que les modèles des serveurs d'inférence enregistrés. Touche un modèle pour le retenir.")
         }
     }
 
@@ -165,19 +231,49 @@ struct AgentEditor: View {
         }
     }
 
+    @ViewBuilder
     private var scopeSection: some View {
         Section {
             Picker("Portée", selection: $scopeKind) {
                 ForEach(TargetKind.allCases) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
-            if scopeKind != .all {
-                TextField(scopeKind == .tag ? "prod, edge" : "linux, docker", text: $scopeValue)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+
+            switch scopeKind {
+            case .all:
+                Text("L'agent voit toutes les machines du parc.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case .host:
+                Picker("Machine", selection: $scopeValue) {
+                    Text("Choisir…").tag("")
+                    ForEach(hosts) { host in
+                        Text("\(host.name) (\(host.kind.label))")
+                            .tag(String(host.id))
+                    }
+                }
+            case .tag:
+                Picker("Étiquette", selection: $scopeValue) {
+                    Text("Choisir…").tag("")
+                    ForEach(tags, id: \.self) { Text($0).tag($0) }
+                }
+                if tags.isEmpty {
+                    Text("Aucune étiquette dans l'inventaire.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            case .kind:
+                Picker("Type de machine", selection: $scopeValue) {
+                    Text("Choisir…").tag("")
+                    ForEach(HostKind.allCases, id: \.rawValue) { kind in
+                        Text(kind.label).tag(kind.rawValue)
+                    }
+                }
             }
         } header: {
             Text("Périmètre")
+        } footer: {
+            Text("Le périmètre est relu à chaque exécution : une machine qui entre dans l'étiquette est vue au cycle suivant.")
         }
     }
 
@@ -215,6 +311,30 @@ struct AgentEditor: View {
         } footer: {
             Text("L'agent ne peut proposer que ces actions. Celles marquées d'une main levée exigent toujours ta validation, quel que soit le régime.")
         }
+    }
+
+    /// Quatre échéances qui couvrent l'usage courant ; le champ libre reste là
+    /// pour les expressions cron particulières.
+    private var cronPresets: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(AgentCronPreset.allCases) { preset in
+                    Button(preset.label) { cron = preset.expression }
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(cron == preset.expression ? Color.accentColor : Color.secondary)
+                }
+                if !cron.isEmpty {
+                    Button("Effacer") { cron = "" }
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .scrollClipDisabled()
     }
 
     @ViewBuilder
@@ -255,6 +375,22 @@ struct AgentEditor: View {
     // MARK: - État
 
     private func prefill() {
+        if let agent {
+            name = agent.name
+            summary = agent.description ?? ""
+            systemPrompt = agent.systemPrompt ?? ""
+            endpointID = agent.endpointID
+            model = agent.model
+            role = agent.role
+            mode = agent.mode
+            scopeKind = agent.scope
+            scopeValue = agent.scopeValue ?? ""
+            allowedActions = Set(agent.allowedActions)
+            maxActions = agent.maxActions
+            cron = agent.cron ?? ""
+            enabled = agent.enabled
+            return
+        }
         if endpointID == nil {
             // On s'ouvre sur un serveur qui répond : sinon le formulaire naît
             // condamné à échouer.
@@ -279,24 +415,66 @@ struct AgentEditor: View {
 
     private var payload: AgentPayload {
         let trimmedCron = cron.trimmingCharacters(in: .whitespaces)
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespaces)
+        let trimmedPrompt = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         return AgentPayload(
             name: name.trimmingCharacters(in: .whitespaces),
-            description: catalog.roles[role]?.description,
+            description: trimmedSummary.isEmpty ? catalog.roles[role]?.description : trimmedSummary,
             role: role,
             endpointID: endpointID ?? 0,
             model: model,
-            systemPrompt: nil,
+            systemPrompt: trimmedPrompt.isEmpty ? nil : trimmedPrompt,
             mode: mode.rawValue,
             scopeKind: scopeKind.rawValue,
             scopeValue: scopeKind == .all ? nil : scopeValue.trimmingCharacters(in: .whitespaces),
             allowedActions: allowedActions.sorted(),
             maxActions: maxActions,
             cron: trimmedCron.isEmpty ? nil : trimmedCron,
-            enabled: true)
+            enabled: enabled)
+    }
+
+    /// Le corps d'un `PATCH` : tout ce que le formulaire porte, avec `null`
+    /// explicite sur ce qui a été vidé — sans quoi l'ancienne valeur resterait.
+    private var patchBody: [String: JSONValue] {
+        let trimmedCron = cron.trimmingCharacters(in: .whitespaces)
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespaces)
+        let trimmedPrompt = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedScope = scopeValue.trimmingCharacters(in: .whitespaces)
+        return [
+            "name": .string(name.trimmingCharacters(in: .whitespaces)),
+            "description": trimmedSummary.isEmpty ? .null : .string(trimmedSummary),
+            "system_prompt": trimmedPrompt.isEmpty ? .null : .string(trimmedPrompt),
+            "role": .string(role),
+            "endpoint_id": .number(Double(endpointID ?? 0)),
+            "model": .string(model),
+            "mode": .string(mode.rawValue),
+            "scope_kind": .string(scopeKind.rawValue),
+            "scope_value": scopeKind == .all || trimmedScope.isEmpty ? .null : .string(trimmedScope),
+            "allowed_actions": .array(allowedActions.sorted().map { .string($0) }),
+            "max_actions": .number(Double(maxActions)),
+            "cron": trimmedCron.isEmpty ? .null : .string(trimmedCron),
+            "enabled": .bool(enabled),
+        ]
     }
 
     private var previewKey: String {
         "\(role)|\(scopeKind.rawValue)|\(scopeValue)|\(model)|\(endpointID ?? 0)|\(isValid)"
+    }
+
+    // MARK: - Réseau
+
+    private func loadHosts() async {
+        guard let client = session.client else { return }
+        hosts = (try? await client.get("/hosts")) ?? []
+    }
+
+    private func loadTags() async {
+        guard let client = session.client else { return }
+        // L'inventaire renvoie les étiquettes avec leur nombre de machines :
+        // seules les valeurs servent ici.
+        let response: JSONValue? = try? await client.get("/inventory")
+        tags = (response?["tags"]?.arrayValue ?? [])
+            .compactMap { $0["tag"]?.stringValue }
     }
 
     private func loadPreview() async {
@@ -321,13 +499,41 @@ struct AgentEditor: View {
     private func save() async {
         isSaving = true
         defer { isSaving = false }
+        guard let client = session.client else { return }
         do {
-            try await onSave(payload)
+            if let agent {
+                let _: JSONValue = try await client.patch("/agents/\(agent.id)",
+                                                          body: patchBody)
+            } else {
+                let _: JSONValue = try await client.post("/agents", body: payload)
+            }
+            await onSaved()
             dismiss()
         } catch let error as APIError {
+            if error.kind == .unauthorized { session.handleUnauthorized() }
             saveError = error
         } catch {
             saveError = APIError.transport(error)
+        }
+    }
+}
+
+/// Les échéances de planification qui couvrent l'usage courant.
+enum AgentCronPreset: String, CaseIterable, Identifiable, Sendable {
+    case quarterHourly = "*/15 * * * *"
+    case hourly = "5 * * * *"
+    case everySixHours = "5 */6 * * *"
+    case daily = "0 6 * * *"
+
+    var id: String { rawValue }
+    var expression: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .quarterHourly: "toutes les 15 min"
+        case .hourly: "toutes les heures"
+        case .everySixHours: "toutes les 6 h"
+        case .daily: "chaque matin"
         }
     }
 }

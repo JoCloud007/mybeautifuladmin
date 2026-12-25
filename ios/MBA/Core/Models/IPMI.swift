@@ -341,6 +341,122 @@ struct BMCTestResult: Decodable, Sendable {
     }
 }
 
+// MARK: - Diagnostic avant enregistrement
+
+/// Corps de `POST /ipmi/diagnose` : la chaîne complète, testée avant de créer
+/// le contrôleur.
+struct BMCDiagnoseBody: Encodable, Sendable {
+    var address: String
+    var port: Int
+    var credentialID: Int
+    var secure: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case address, port, secure
+        case credentialID = "credential_id"
+    }
+}
+
+/// Réponse de `POST /ipmi/diagnose`.
+struct BMCDiagnoseResult: Decodable, Sendable {
+    var ok: Bool
+    var steps: [BMCDiagnosticStep]
+    var snapshot: JSONValue?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, steps, snapshot
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
+        steps = (try? c.decode([BMCDiagnosticStep].self, forKey: .steps)) ?? []
+        snapshot = try? c.decodeIfPresent(JSONValue.self, forKey: .snapshot)
+    }
+
+    /// L'étape qui casse, s'il y en a une — c'est elle que le formulaire met
+    /// en avant pour dire quoi corriger.
+    var failedStep: BMCDiagnosticStep? {
+        steps.first { !$0.ok }
+    }
+
+    var summary: String {
+        guard let failed = failedStep else {
+            return steps.last?.detail ?? "Chaîne complète vérifiée."
+        }
+        return [failed.label + " : " + failed.detail, failed.hint]
+            .compactMap { $0 }
+            .joined(separator: "\n\n")
+    }
+}
+
+/// Corps de `POST /ipmi` : le contrôleur tel que le formulaire le déclare.
+struct BMCCreateBody: Encodable, Sendable {
+    var name: String
+    var address: String
+    var port: Int
+    var credentialID: Int
+    var mode: String
+    var secure: Bool
+    var proxyHostID: Int?
+    var serverHostID: Int?
+    var tags: [String]
+    /// Enregistrer malgré un diagnostic en échec, pour débrancher plus tard.
+    var force: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name, address, port, mode, secure, tags, force
+        case credentialID = "credential_id"
+        case proxyHostID = "proxy_host_id"
+        case serverHostID = "server_host_id"
+    }
+}
+
+/// Les deux transports acceptés par le serveur.
+enum BMCMode: String, CaseIterable, Identifiable, Sendable {
+    case redfish, ipmitool
+
+    var id: String { rawValue }
+
+    var label: String { self == .redfish ? "Redfish" : "ipmitool" }
+
+    var hint: String {
+        self == .redfish
+            ? "HTTPS direct vers le contrôleur. Rien à installer côté serveur."
+            : "Relayé en SSH par une machine du parc : indispensable quand le BMC n'expose pas Redfish."
+    }
+}
+
+// MARK: - Métriques d'un hôte
+
+/// Réponse de `GET /hosts/{id}/metrics` : séries brutes par nom de métrique.
+///
+/// Distincte de `MultiSeries` (qui clée par `hostID:métrique` et n'existe que
+/// pour `/monitoring/series`).
+struct HostMetricsSeries: Decodable, Sendable {
+    var range: String
+    var bucket: Int
+    var series: [String: [[Double]]]
+
+    enum CodingKeys: String, CodingKey {
+        case range, bucket, series
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        range = (try? c.decode(String.self, forKey: .range)) ?? "1h"
+        bucket = (try? c.decode(Int.self, forKey: .bucket)) ?? 60
+        series = (try? c.decode([String: [[Double]]].self, forKey: .series)) ?? [:]
+    }
+
+    func points(_ metric: String) -> [MetricPoint] {
+        (series[metric] ?? []).compactMap { pair in
+            guard pair.count == 2 else { return nil }
+            return MetricPoint(date: Date(timeIntervalSince1970: pair[0]), value: pair[1])
+        }
+    }
+}
+
 /// Les gestes d'alimentation d'un contrôleur hors-bande.
 ///
 /// Ils s'appliquent au matériel, sans passer par le système : d'où les

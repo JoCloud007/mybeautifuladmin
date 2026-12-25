@@ -181,6 +181,10 @@ enum GuestKind: String, Codable, Sendable {
 
     /// Un conteneur LXC ne connaît ni suspension ni `reset` matériel.
     var supportsSuspend: Bool { self == .qemu }
+
+    /// Le reset matériel est un geste de VM : un conteneur n'a pas de bouton
+    /// reset, `vzreset` n'existe pas.
+    var supportsReset: Bool { self == .qemu }
 }
 
 /// Réponse de `GET /proxmox/{id}/guests`.
@@ -271,6 +275,24 @@ struct PVEGuestDetail: Codable, Sendable {
             guard point.maxMem > 0 else { return nil }
             return MetricPoint(date: point.date, value: 100 * point.mem / point.maxMem)
         }
+    }
+
+    /// Trafic entrant de la carte de l'invité, en octets par seconde : c'est
+    /// déjà l'unité du RRD, aucune conversion n'est nécessaire.
+    var networkInPoints: [MetricPoint] {
+        history.compactMap { point in
+            point.netIn.map { MetricPoint(date: point.date, value: $0) }
+        }
+    }
+
+    var networkOutPoints: [MetricPoint] {
+        history.compactMap { point in
+            point.netOut.map { MetricPoint(date: point.date, value: $0) }
+        }
+    }
+
+    var hasNetworkHistory: Bool {
+        networkInPoints.count > 1 || networkOutPoints.count > 1
     }
 }
 
@@ -368,6 +390,11 @@ struct PVEHistoryPoint: Codable, Identifiable, Sendable {
     var cpu: Double
     var mem: Double
     var maxMem: Double
+    /// Débit entrant et sortant de la carte réseau, en octets par seconde.
+    /// Absents sur un invité sans interface : les courbes disparaissent alors
+    /// au lieu de tracer un plat à zéro qui ferait croire à un lien muet.
+    var netIn: Double?
+    var netOut: Double?
 
     var id: Double { time }
     var date: Date { Date(timeIntervalSince1970: time) }
@@ -375,6 +402,8 @@ struct PVEHistoryPoint: Codable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case time, cpu, mem
         case maxMem = "maxmem"
+        case netIn = "netin"
+        case netOut = "netout"
     }
 
     init(from decoder: Decoder) throws {
@@ -383,6 +412,8 @@ struct PVEHistoryPoint: Codable, Identifiable, Sendable {
         cpu = (try? c.decode(Double.self, forKey: .cpu)) ?? 0
         mem = (try? c.decode(Double.self, forKey: .mem)) ?? 0
         maxMem = (try? c.decode(Double.self, forKey: .maxMem)) ?? 0
+        netIn = try c.decodeIfPresent(Double.self, forKey: .netIn)
+        netOut = try c.decodeIfPresent(Double.self, forKey: .netOut)
     }
 }
 
@@ -506,5 +537,106 @@ struct PVEConfigPayload: Encodable, Sendable {
     var cores: Int?
     var memory: Int?
     var name: String?
+    /// La description libre de l'invité — notes d'exploitation, emplacement de
+    /// la sauvegarde… Proxmox la rend telle quelle dans `config.description`.
+    var description: String?
     var onboot: Bool?
+}
+
+// MARK: - Adoption
+
+/// Réponse de `GET /proxmox/candidates` : un hôte déjà supervisé en SSH dont
+/// l'inventaire a reconnu `/etc/pve`. Le basculer en type « proxmox » débloque
+/// l'administration des VM, mais exige un jeton d'API.
+struct PVECandidate: Codable, Identifiable, Hashable, Sendable {
+    let id: Int
+    var name: String
+    var address: String
+    /// Version de `pve-manager` relevée par le collecteur, quand elle est connue.
+    var version: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, address, version
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        name = (try? c.decode(String.self, forKey: .name)) ?? "—"
+        address = (try? c.decode(String.self, forKey: .address)) ?? ""
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+    }
+}
+
+// MARK: - Clone et migration
+
+/// Corps de `POST /proxmox/{id}/guests/{kind}/{vmid}/clone`.
+///
+/// `newid` à `nil` laisse Proxmox choisir le prochain VMID libre : c'est le cas
+/// courant, et le numéro retenu revient dans la réponse.
+struct PVEClonePayload: Encodable, Sendable {
+    var name: String
+    /// Complet : les disques sont copiés. Lié : le clone dépend du disque parent
+    /// et démarrer ne coûte qu'un instant, mais supprimer le parent casse tout.
+    var full: Bool
+    var newid: Int? = nil
+    var target: String? = nil
+}
+
+/// Réponse du clone : l'API renvoie le VMID réellement attribué.
+struct PVECloneResult: Decodable, Sendable {
+    var ok: Bool
+    var newid: Int
+    var task: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, newid, task
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
+        newid = (try? c.decode(Int.self, forKey: .newid)) ?? 0
+        task = try c.decodeIfPresent(String.self, forKey: .task)
+    }
+}
+
+/// Corps de `POST /proxmox/{id}/guests/{kind}/{vmid}/migrate`.
+struct PVEMigratePayload: Encodable, Sendable {
+    var target: String
+    /// Migration à chaud : l'invité continue de tourner pendant le transfert.
+    var online: Bool
+    /// Un disque local n'est pas sur un stockage partagé : sans cette option la
+    /// migration est refusée par Proxmox plutôt que d'être faite à moitié.
+    var withLocalDisks: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case target, online
+        case withLocalDisks = "with_local_disks"
+    }
+}
+
+// MARK: - Consoles
+
+/// Réponse de `GET /proxmox/{id}/guests/{kind}/{vmid}/vnc`.
+///
+/// Le mot de passe RFB *est* le ticket : il ne vaut qu'une minute et pour une
+/// seule ouverture de canal, d'où le `handle` qui lie le WebSocket au ticket.
+struct PVEVNCSession: Decodable, Sendable {
+    var node: String
+    var url: String?
+    var password: String
+    var handle: String
+
+    enum CodingKeys: String, CodingKey {
+        case node, url, password, handle
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        node = (try? c.decode(String.self, forKey: .node)) ?? ""
+        url = try c.decodeIfPresent(String.self, forKey: .url)
+        password = (try? c.decode(String.self, forKey: .password)) ?? ""
+        handle = (try? c.decode(String.self, forKey: .handle)) ?? ""
+    }
 }

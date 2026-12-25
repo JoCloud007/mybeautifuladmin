@@ -14,6 +14,7 @@ struct RemediationView: View {
     @State private var search = ""
     @State private var runner = ActionRunner()
     @State private var isCreating = false
+    @State private var editing: RemediationRule?
 
     var body: some View {
         List {
@@ -51,9 +52,12 @@ struct RemediationView: View {
         }
         .sheet(isPresented: $isCreating) {
             if let catalog {
-                RuleEditor(catalog: catalog) { payload in
-                    try await create(payload)
-                }
+                RuleEditor(catalog: catalog, rule: nil) { await load() }
+            }
+        }
+        .sheet(item: $editing) { rule in
+            if let catalog {
+                RuleEditor(catalog: catalog, rule: rule) { await load() }
             }
         }
         .navigationDestination(for: RemediationRule.self) { rule in
@@ -61,6 +65,7 @@ struct RemediationView: View {
                            runs: state.value?.runs.filter { $0.ruleID == rule.id } ?? [],
                            onRun: { confirmRun(rule) },
                            onToggle: { await toggle(rule) },
+                           onEdit: { editing = rule },
                            onDelete: { confirmDelete(rule) })
         }
         .actionResult(runner)
@@ -72,6 +77,9 @@ struct RemediationView: View {
         let active = list.rules.filter(\.enabled)
         let destructive = active.filter(\.allowDestructive)
         let capped = active.filter(\.isCapped)
+        let total = list.rules.reduce(0) { $0 + $1.stats.total }
+        let succeeded = list.rules.reduce(0) { $0 + $1.stats.ok }
+        let successRate = total > 0 ? Double(succeeded) / Double(total) * 100 : nil
 
         return Section {
             VStack(spacing: Metrics.spacing) {
@@ -81,8 +89,16 @@ struct RemediationView: View {
                              symbol: "wand.and.sparkles",
                              tint: active.isEmpty ? Palette.idle : Palette.ok,
                              trailing: "/ \(list.rules.count)")
-                    StatTile(value: "\(list.runs.filter { $0.startedAt != nil }.count)",
-                             label: "Exécutions récentes", symbol: "clock.arrow.circlepath")
+                    StatTile(value: Format.integer(list.rules.reduce(0) { $0 + $1.stats.today }),
+                             label: "Exécutions 24 h", symbol: "clock.arrow.circlepath",
+                             tint: Palette.idle)
+                    StatTile(value: Format.percent(successRate, digits: 0),
+                             label: "Taux de réussite",
+                             symbol: "checkmark.circle",
+                             tint: Palette.severity(successRate.map { 100 - $0 }))
+                    StatTile(value: Format.integer(total), label: "Exécutions au total",
+                             symbol: "list.number",
+                             trailing: succeeded > 0 ? "\(Format.integer(succeeded)) OK" : nil)
                 }
 
                 if !destructive.isEmpty {
@@ -242,12 +258,6 @@ struct RemediationView: View {
         await load()
     }
 
-    private func create(_ payload: RemediationPayload) async throws {
-        guard let client = session.client else { return }
-        let _: JSONValue = try await client.post("/remediation", body: payload)
-        await load()
-    }
-
     // MARK: - Réseau
 
     private var normalizedSearch: String {
@@ -391,6 +401,7 @@ private struct RuleDetailView: View {
     let runs: [RemediationRun]
     let onRun: () -> Void
     let onToggle: () async -> Void
+    let onEdit: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -485,6 +496,12 @@ private struct RuleDetailView: View {
                         }
                         .buttonStyle(.borderedProminent)
 
+                        Button(action: onEdit) {
+                            Label("Modifier la règle", systemImage: "pencil")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+
                         Button {
                             Task { await onToggle() }
                         } label: {
@@ -512,19 +529,27 @@ private struct RuleDetailView: View {
     }
 }
 
-// MARK: - Création
+// MARK: - Création et modification
 
 private struct RuleEditor: View {
     let catalog: RemediationCatalog
-    let onSave: (RemediationPayload) async throws -> Void
+    /// La règle à modifier ; `nil` pour une création.
+    var rule: RemediationRule?
+    let onSaved: () async -> Void
 
     @Environment(SessionStore.self) private var session
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
+    @State private var summary = ""
     @State private var trigger = ""
     @State private var action = ""
-    @State private var parameter = ""
+    /// Un champ par paramètre : le service à redémarrer, l'agent à consulter,
+    /// le code de constat visé, le seuil de disque.
+    @State private var service = ""
+    @State private var container = ""
+    @State private var code = ""
+    @State private var threshold = ""
     @State private var agentID: Int?
     @State private var scopeKind: TargetKind = .all
     @State private var scopeValue = ""
@@ -532,6 +557,9 @@ private struct RuleEditor: View {
     @State private var cooldownMinutes = 30
     @State private var maxPerDay = 3
     @State private var allowDestructive = false
+    @State private var enabled = true
+
+    private var isEditing: Bool { rule != nil }
 
     @State private var preview: RemediationPreview?
     @State private var previewError: APIError?
@@ -543,6 +571,8 @@ private struct RuleEditor: View {
             Form {
                 Section("Règle") {
                     TextField("Nom", text: $name)
+                    TextField("Description (facultative)", text: $summary, axis: .vertical)
+                        .lineLimit(1...3)
                     Picker("Quand", selection: $trigger) {
                         ForEach(catalog.sortedTriggers, id: \.key) { entry in
                             Text(entry.trigger.label).tag(entry.key)
@@ -563,24 +593,8 @@ private struct RuleEditor: View {
                     }
                 }
 
-                if let spec = catalog.actions[action], !spec.params.isEmpty {
-                    Section {
-                        if spec.params.contains("agent_id") {
-                            Picker("Agent", selection: $agentID) {
-                                Text("Choisir…").tag(Int?.none)
-                                ForEach(catalog.agents) { agent in
-                                    Text("\(agent.name) (\(agent.mode))").tag(Int?.some(agent.id))
-                                }
-                            }
-                        } else {
-                            TextField(spec.params.first ?? "Paramètre", text: $parameter)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                        }
-                    } header: {
-                        Text("Paramètre requis")
-                    }
-                }
+                triggerParamsSection
+                actionParamsSection
 
                 if catalog.actions[action]?.destructive == true {
                     Section {
@@ -610,6 +624,7 @@ private struct RuleEditor: View {
                     Stepper("Délai de garde : \(cooldownMinutes) min",
                             value: $cooldownMinutes, in: 1...1440)
                     Stepper("Au plus \(maxPerDay) fois par jour", value: $maxPerDay, in: 1...50)
+                    Toggle("Règle active", isOn: $enabled)
                 } header: {
                     Text("Garde-fous")
                 } footer: {
@@ -626,29 +641,93 @@ private struct RuleEditor: View {
                     }
                 }
             }
-            .navigationTitle("Règle")
+            .navigationTitle(isEditing ? "Modifier la règle" : "Règle")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Annuler") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Créer") { Task { await save() } }
+                    Button(isEditing ? "Enregistrer" : "Créer") { Task { await save() } }
                         .disabled(!isValid || isSaving)
                 }
             }
-            .onAppear {
-                if trigger.isEmpty { trigger = catalog.sortedTriggers.first?.key ?? "" }
-                if action.isEmpty {
-                    // On s'ouvre sur une action qui ne réclame ni paramètre ni
-                    // autorisation : sinon le formulaire naît invalide, avec un
-                    // bouton « Créer » grisé sans qu'on sache pourquoi.
-                    action = catalog.sortedActions.first {
-                        $0.action.params.isEmpty && !$0.action.destructive
-                    }?.key ?? catalog.sortedActions.first?.key ?? ""
-                }
-            }
+            .onAppear(perform: prefill)
             .task(id: previewKey) { await loadPreview() }
+        }
+    }
+
+    // MARK: - Paramètres
+
+    /// Ce que le déclencheur accepte de préciser : un code de constat pour
+    /// l'audit de sécurité, un seuil pour la pression disque, un nom de
+    /// conteneur pour les conteneurs arrêtés. Vides, ils élargissent la règle.
+    @ViewBuilder
+    private var triggerParamsSection: some View {
+        if trigger == "security_finding" {
+            Section {
+                TextField("Code de constat (ex. ssh_root_login)", text: $code)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.callout.monospaced())
+            } header: {
+                Text("Constat visé")
+            } footer: {
+                Text("Vide : la règle réagit à n'importe quel constat de sécurité non ignoré.")
+            }
+        }
+        if trigger == "disk_pressure" {
+            Section {
+                TextField("Seuil de remplissage (%)", text: $threshold)
+                    .keyboardType(.decimalPad)
+            } header: {
+                Text("Seuil")
+            } footer: {
+                Text("Vide : 90 % — le seuil par défaut du serveur.")
+            }
+        }
+        if trigger == "container_stopped" {
+            Section {
+                TextField("Nom du conteneur", text: $container)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.callout.monospaced())
+            } header: {
+                Text("Conteneur visé")
+            } footer: {
+                Text("Vide : la règle réagit à n'importe quel conteneur arrêté du périmètre.")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actionParamsSection: some View {
+        if let spec = catalog.actions[action], !spec.params.isEmpty {
+            Section {
+                ForEach(spec.params, id: \.self) { parameter in
+                    if parameter == "agent_id" {
+                        Picker("Agent", selection: $agentID) {
+                            Text("Choisir…").tag(Int?.none)
+                            ForEach(catalog.agents) { agent in
+                                Text("\(agent.name) (\(agent.mode))").tag(Int?.some(agent.id))
+                            }
+                        }
+                    } else if parameter == "service" {
+                        TextField("Service (ex. nginx)", text: $service)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.callout.monospaced())
+                    } else {
+                        TextField(parameter, text: $service)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                }
+            } header: {
+                Text("Paramètres de l'action")
+            } footer: {
+                Text("Sans ces paramètres, le serveur refuse la règle : ils désignent ce sur quoi elle agit.")
+            }
         }
     }
 
@@ -685,20 +764,73 @@ private struct RuleEditor: View {
 
     // MARK: - État
 
-    private var params: [String: String] {
-        guard let spec = catalog.actions[action], let key = spec.params.first else { return [:] }
-        if key == "agent_id" {
-            return agentID.map { [key: String($0)] } ?? [:]
+    private func prefill() {
+        guard let rule else {
+            if trigger.isEmpty { trigger = catalog.sortedTriggers.first?.key ?? "" }
+            if action.isEmpty {
+                // On s'ouvre sur une action qui ne réclame ni paramètre ni
+                // autorisation : sinon le formulaire naît invalide, avec un
+                // bouton « Créer » grisé sans qu'on sache pourquoi.
+                action = catalog.sortedActions.first {
+                    $0.action.params.isEmpty && !$0.action.destructive
+                }?.key ?? catalog.sortedActions.first?.key ?? ""
+            }
+            return
         }
-        let value = parameter.trimmingCharacters(in: .whitespaces)
-        return value.isEmpty ? [:] : [key: value]
+        name = rule.name
+        summary = rule.description ?? ""
+        trigger = rule.trigger
+        action = rule.action
+        scopeKind = rule.scope
+        scopeValue = rule.scopeValue ?? ""
+        confirmMinutes = max(1, rule.confirmSeconds / 60)
+        cooldownMinutes = max(1, rule.cooldownSeconds / 60)
+        maxPerDay = rule.maxPerDay
+        allowDestructive = rule.allowDestructive
+        enabled = rule.enabled
+        service = rule.params["service"]?.stringValue ?? ""
+        container = rule.params["container"]?.stringValue ?? ""
+        code = rule.params["code"]?.stringValue ?? ""
+        threshold = rule.params["threshold"]?.stringValue ?? ""
+        agentID = rule.params["agent_id"]?.intValue
+    }
+
+    /// Les paramètres de la règle, tous champs confondus : ceux de l'action
+    /// comme ceux du déclencheur. Un champ vide n'est pas envoyé.
+    private var params: [String: String] {
+        var result: [String: String] = [:]
+        let trimmedService = service.trimmingCharacters(in: .whitespaces)
+        let trimmedContainer = container.trimmingCharacters(in: .whitespaces)
+        let trimmedCode = code.trimmingCharacters(in: .whitespaces)
+        let trimmedThreshold = threshold.trimmingCharacters(in: .whitespaces)
+
+        for parameter in catalog.actions[action]?.params ?? [] {
+            switch parameter {
+            case "agent_id":
+                if let agentID { result[parameter] = String(agentID) }
+            case "service":
+                if !trimmedService.isEmpty { result[parameter] = trimmedService }
+            default:
+                if !trimmedService.isEmpty { result[parameter] = trimmedService }
+            }
+        }
+        if trigger == "security_finding", !trimmedCode.isEmpty { result["code"] = trimmedCode }
+        if trigger == "disk_pressure", !trimmedThreshold.isEmpty {
+            result["threshold"] = trimmedThreshold
+        }
+        if trigger == "container_stopped", !trimmedContainer.isEmpty {
+            result["container"] = trimmedContainer
+        }
+        return result
     }
 
     private var isValid: Bool {
         guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
         guard !trigger.isEmpty, !action.isEmpty else { return false }
         guard let spec = catalog.actions[action] else { return false }
-        if !spec.params.isEmpty && params.isEmpty { return false }
+        // Chaque paramètre exigé par l'action doit être renseigné : sans eux,
+        // le serveur refuse la règle en 400.
+        for parameter in spec.params where params[parameter] == nil { return false }
         if spec.destructive && !allowDestructive { return false }
         if scopeKind != .all && scopeValue.trimmingCharacters(in: .whitespaces).isEmpty {
             return false
@@ -707,9 +839,10 @@ private struct RuleEditor: View {
     }
 
     private var payload: RemediationPayload {
-        RemediationPayload(
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespaces)
+        return RemediationPayload(
             name: name.trimmingCharacters(in: .whitespaces),
-            description: nil,
+            description: trimmedSummary.isEmpty ? nil : trimmedSummary,
             trigger: trigger,
             action: action,
             params: params,
@@ -720,11 +853,42 @@ private struct RuleEditor: View {
             cooldownSeconds: cooldownMinutes * 60,
             maxPerDay: maxPerDay,
             allowDestructive: allowDestructive,
-            enabled: true)
+            enabled: enabled)
+    }
+
+    /// Le corps d'un `PATCH` : ce que le formulaire porte, `null` explicite sur
+    /// ce qui a été vidé — sans quoi l'ancienne valeur resterait en base.
+    private var patchBody: RemediationPatchBody {
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespaces)
+        let trimmedScope = scopeValue.trimmingCharacters(in: .whitespaces)
+        let paramsJSON: [String: JSONValue] = params.reduce(into: [:]) { result, entry in
+            // `threshold` est un nombre côté serveur, les autres des chaînes.
+            if entry.key == "threshold", let number = Double(entry.value) {
+                result[entry.key] = .number(number)
+            } else if entry.key == "agent_id", let number = Int(entry.value) {
+                result[entry.key] = .number(Double(number))
+            } else {
+                result[entry.key] = .string(entry.value)
+            }
+        }
+        return [
+            "name": .string(name.trimmingCharacters(in: .whitespaces)),
+            "description": trimmedSummary.isEmpty ? .null : .string(trimmedSummary),
+            "trigger": .string(trigger),
+            "action": .string(action),
+            "params": .object(paramsJSON),
+            "scope_kind": .string(scopeKind.rawValue),
+            "scope_value": scopeKind == .all || trimmedScope.isEmpty ? .null : .string(trimmedScope),
+            "confirm_seconds": .number(Double(confirmMinutes * 60)),
+            "cooldown_seconds": .number(Double(cooldownMinutes * 60)),
+            "max_per_day": .number(Double(maxPerDay)),
+            "allow_destructive": .bool(allowDestructive),
+            "enabled": .bool(enabled),
+        ]
     }
 
     private var previewKey: String {
-        "\(trigger)|\(action)|\(scopeKind.rawValue)|\(scopeValue)|\(isValid)"
+        "\(trigger)|\(action)|\(scopeKind.rawValue)|\(scopeValue)|\(params.count)|\(isValid)"
     }
 
     private func loadPreview() async {
@@ -749,10 +913,18 @@ private struct RuleEditor: View {
     private func save() async {
         isSaving = true
         defer { isSaving = false }
+        guard let client = session.client else { return }
         do {
-            try await onSave(payload)
+            if let rule {
+                let _: JSONValue = try await client.patch("/remediation/\(rule.id)",
+                                                          body: patchBody)
+            } else {
+                let _: JSONValue = try await client.post("/remediation", body: payload)
+            }
+            await onSaved()
             dismiss()
         } catch let error as APIError {
+            if error.kind == .unauthorized { session.handleUnauthorized() }
             saveError = error
         } catch {
             saveError = APIError.transport(error)

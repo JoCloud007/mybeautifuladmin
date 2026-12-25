@@ -1,73 +1,77 @@
 import SwiftUI
 
-/// Découverte réseau : lancer un balayage, et adopter ce qu'on y trouve.
+/// Découverte réseau : balayer, constater, adopter.
+///
+/// Deux sources d'inventaire : le balayage réseau en direct (WebSocket, avec
+/// progression et arrêt possible) et l'inventaire d'un tailnet. Toutes deux
+/// alimentent la même table de résultats, que l'on peut vider d'un geste.
 struct DiscoveryView: View {
+    @State private var tab: DiscoveryTab = .network
+
+    var body: some View {
+        Group {
+            switch tab {
+            case .network: DiscoveryNetworkTab()
+            case .tailscale: DiscoveryTailscaleView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemGroupedBackground))
+        .safeAreaInset(edge: .top, spacing: 0) {
+            Picker("Source", selection: $tab) {
+                ForEach(DiscoveryTab.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(.bar)
+        }
+        .navigationTitle("Découverte")
+    }
+}
+
+enum DiscoveryTab: String, CaseIterable, Identifiable, Sendable {
+    case network, tailscale
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .network: "Réseau"
+        case .tailscale: "Tailscale"
+        }
+    }
+}
+
+// MARK: - Onglet réseau
+
+struct DiscoveryNetworkTab: View {
     @Environment(SessionStore.self) private var session
 
     @State private var state: Loadable<[DiscoveryResult]> = .idle
     @State private var suggestions: DiscoverySuggestions?
+    @State private var scan = DiscoveryScanClient()
+    @State private var targets = ""
+    @State private var usesAllPorts = false
     @State private var search = ""
     @State private var runner = ActionRunner()
-    @State private var isScanning = false
     @State private var adopting: DiscoveryResult?
+    @State private var credentials: [Credential] = []
 
     var body: some View {
         List {
+            scanSection
+
             if let error = state.error, state.value != nil {
                 InlineErrorBanner(error: error) { Task { await load() } }
                     .listRowBackground(Color.clear)
             }
 
+            if scan.isScanning { liveSection }
+
             if let results = state.value {
                 summarySection(results)
-
-                let visible = results.filter { $0.matches(normalizedSearch) }
-                if visible.isEmpty {
-                    Section {
-                        EmptyState(
-                            title: results.isEmpty ? "Rien de découvert" : "Aucun résultat",
-                            message: results.isEmpty
-                                ? "Lance un balayage pour repérer ce qui répond sur ton réseau. Les adresses trouvées peuvent ensuite être adoptées dans le parc."
-                                : "Rien ne correspond à « \(search) ».",
-                            symbol: "dot.radiowaves.left.and.right",
-                            actionTitle: results.isEmpty ? "Lancer un balayage" : nil,
-                            action: results.isEmpty ? { isScanning = true } : nil)
-                            .listRowBackground(Color.clear)
-                    }
-                } else {
-                    let newcomers = visible.filter { !$0.isKnown }
-                    let known = visible.filter(\.isKnown)
-
-                    if !newcomers.isEmpty {
-                        Section {
-                            ForEach(newcomers) { result in
-                                ResultRow(result: result)
-                                    .swipeActions(edge: .trailing) {
-                                        Button("Ignorer", systemImage: "eye.slash") {
-                                            confirmIgnore(result)
-                                        }
-                                        .tint(Palette.idle)
-                                        Button("Adopter", systemImage: "plus.circle") {
-                                            adopting = result
-                                        }
-                                        .tint(.accentColor)
-                                    }
-                            }
-                        } header: {
-                            Text("Hors parc · \(newcomers.count)")
-                        } footer: {
-                            Text("Balaie vers la gauche pour adopter une adresse dans le parc, ou l'écarter des prochains résultats.")
-                        }
-                    }
-
-                    if !known.isEmpty {
-                        Section("Déjà supervisés · \(known.count)") {
-                            ForEach(known) { result in
-                                ResultRow(result: result)
-                            }
-                        }
-                    }
-                }
+                resultSections(results)
             }
         }
         .listStyle(.insetGrouped)
@@ -78,32 +82,106 @@ struct DiscoveryView: View {
                 ErrorState(error: error) { Task { await load() } }
             }
         }
-        .navigationTitle("Découverte")
         .searchable(text: $search, prompt: "Adresse, nom, port")
         .refreshable { await load() }
         .task { await load() }
+        .task { await loadCredentials() }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("Balayer", systemImage: "dot.radiowaves.left.and.right") {
-                    isScanning = true
-                }
-                .disabled(suggestions == nil)
-            }
-        }
-        .sheet(isPresented: $isScanning) {
-            if let suggestions {
-                ScanSheet(suggestions: suggestions) { payload in
-                    try await scan(payload)
+                Menu {
+                    Button("Effacer les résultats", systemImage: "trash", role: .destructive) {
+                        confirmClear()
+                    }
+                    .disabled((state.value ?? []).isEmpty)
+                } label: {
+                    Label("Actions", systemImage: "ellipsis.circle")
                 }
             }
         }
         .sheet(item: $adopting) { result in
-            AdoptSheet(result: result) { payload in
+            AdoptSheet(result: result, credentials: credentials) { payload in
                 try await adopt(payload)
             }
         }
         .actionResult(runner)
+        .onChange(of: scan.phase) { _, phase in
+            if case .finished = phase { Task { await load() } }
+        }
     }
+
+    // MARK: - Balayage
+
+    private var scanSection: some View {
+        Section {
+            TextField("192.168.1.0/24", text: $targets)
+                .font(.callout.monospaced())
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+
+            Toggle("Tous les ports connus", isOn: $usesAllPorts)
+
+            if scan.isScanning {
+                VStack(alignment: .leading, spacing: 8) {
+                    ProgressView(value: Double(scan.done), total: Double(max(scan.total, 1)))
+                    Text(scan.total > 0
+                         ? "\(scan.done) / \(scan.total) adresses testées"
+                         : "Balayage en cours…")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button("Arrêter", systemImage: "stop.fill", role: .destructive) {
+                        scan.stop()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            } else {
+                Button("Lancer le balayage", systemImage: "dot.radiowaves.left.and.right") {
+                    startScan()
+                }
+                .disabled(cleanTargets.isEmpty)
+            }
+
+            if case .failed(let message) = scan.phase {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.warn)
+            }
+        } header: {
+            Text("Balayage")
+        } footer: {
+            Text(usesAllPorts
+                 ? "\(suggestions?.ports.count ?? 0) ports testés par adresse : plus complet, plus lent."
+                 : "Le serveur choisit sa liste de ports par défaut. Un CIDR, une adresse ou une plage — plusieurs valeurs séparées par des virgules.")
+        }
+    }
+
+    private var liveSection: some View {
+        Section {
+            if scan.found.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Aucune adresse pour l'instant…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(scan.found) { candidate in
+                    CandidateRow(candidate: candidate)
+                }
+            }
+        } header: {
+            Text("Trouvé en direct · \(scan.found.count)")
+        }
+    }
+
+    private func startScan() {
+        guard let profile = session.activeProfile else { return }
+        scan.start(profile: profile,
+                   targets: cleanTargets,
+                   ports: usesAllPorts ? suggestions?.ports : nil)
+    }
+
+    // MARK: - Résultats
 
     private func summarySection(_ results: [DiscoveryResult]) -> some View {
         let newcomers = results.filter { !$0.isKnown }
@@ -125,21 +203,56 @@ struct DiscoveryView: View {
         .listRowBackground(Color.clear)
     }
 
-    // MARK: - Actions
+    @ViewBuilder
+    private func resultSections(_ results: [DiscoveryResult]) -> some View {
+        let visible = results.filter { $0.matches(normalizedSearch) }
+        if visible.isEmpty {
+            Section {
+                EmptyState(
+                    title: results.isEmpty ? "Rien de découvert" : "Aucun résultat",
+                    message: results.isEmpty
+                        ? "Lance un balayage pour repérer ce qui répond sur ton réseau. Les adresses trouvées peuvent ensuite être adoptées dans le parc."
+                        : "Rien ne correspond à « \(search) ».",
+                    symbol: "dot.radiowaves.left.and.right")
+                    .listRowBackground(Color.clear)
+            }
+        } else {
+            let newcomers = visible.filter { !$0.isKnown }
+            let known = visible.filter(\.isKnown)
 
-    private func scan(_ payload: DiscoveryScanPayload) async throws {
-        guard let client = session.client else { return }
-        // Le balayage est synchrone côté API : sur un /24 complet il peut durer
-        // une dizaine de secondes, d'où le voile d'attente de l'ActionRunner.
-        await runner.run("Balayage de \(payload.targets)") {
-            let result: DiscoveryScanResult = try await client.post("/discovery/scan",
-                                                                    body: payload)
-            return result.count == 0
-                ? "Aucune adresse n'a répondu."
-                : "\(Format.plural(result.count, "adresse")) trouvée\(result.count > 1 ? "s" : "")."
+            if !newcomers.isEmpty {
+                Section {
+                    ForEach(newcomers) { result in
+                        ResultRow(result: result)
+                            .swipeActions(edge: .trailing) {
+                                Button("Ignorer", systemImage: "eye.slash") {
+                                    confirmIgnore(result)
+                                }
+                                .tint(Palette.idle)
+                                Button("Adopter", systemImage: "plus.circle") {
+                                    adopting = result
+                                }
+                                .tint(.accentColor)
+                            }
+                    }
+                } header: {
+                    Text("Hors parc · \(newcomers.count)")
+                } footer: {
+                    Text("Balaie vers la gauche pour adopter une adresse dans le parc, ou l'écarter des prochains résultats.")
+                }
+            }
+
+            if !known.isEmpty {
+                Section("Déjà supervisés · \(known.count)") {
+                    ForEach(known) { result in
+                        ResultRow(result: result)
+                    }
+                }
+            }
         }
-        await load()
     }
+
+    // MARK: - Actions
 
     private func adopt(_ payload: DiscoveryAdoptPayload) async throws {
         guard let client = session.client else { return }
@@ -148,17 +261,33 @@ struct DiscoveryView: View {
     }
 
     private func confirmIgnore(_ result: DiscoveryResult) {
+        let address = result.address
         runner.confirm(
-            "Ignorer \(result.address) ?",
+            "Ignorer \(address) ?",
             message: "Cette adresse n'apparaîtra plus dans les résultats de découverte, ici comme dans la carte du réseau.",
             confirmLabel: "Ignorer",
             isDestructive: false
         ) { [client = session.client] in
             guard let client else { return nil }
-            let encoded = result.address.addingPercentEncoding(
-                withAllowedCharacters: .urlPathAllowed) ?? result.address
+            let encoded = address.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? address
             try await client.perform("/discovery/ignore/\(encoded)")
-            return "\(result.address) sera passée sous silence."
+            return "\(address) sera passée sous silence."
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            await load()
+        }
+    }
+
+    private func confirmClear() {
+        runner.confirm(
+            "Effacer les résultats ?",
+            message: "Toutes les adresses découvertes qui n'ont pas été adoptées sont oubliées. Les machines déjà dans le parc ne sont pas touchées.",
+            confirmLabel: "Effacer"
+        ) { [client = session.client] in
+            guard let client else { return nil }
+            try await client.delete("/discovery/results")
+            return "Résultats de découverte effacés."
         }
         Task {
             try? await Task.sleep(for: .seconds(1))
@@ -168,6 +297,10 @@ struct DiscoveryView: View {
 
     // MARK: - Réseau
 
+    private var cleanTargets: String {
+        targets.trimmingCharacters(in: .whitespaces)
+    }
+
     private var normalizedSearch: String {
         search.trimmingCharacters(in: .whitespaces).lowercased()
     }
@@ -176,7 +309,8 @@ struct DiscoveryView: View {
         guard let client = session.client else { return }
         state.begin()
         do {
-            state = .loaded(try await client.get("/discovery/results"))
+            let loaded: [DiscoveryResult] = try await client.get("/discovery/results")
+            state = .loaded(loaded)
         } catch let error as APIError {
             if error.kind == .unauthorized { session.handleUnauthorized() }
             if !error.isCancellation { state = .failed(error) }
@@ -186,157 +320,124 @@ struct DiscoveryView: View {
         if suggestions == nil {
             suggestions = try? await client.get("/discovery/suggestions")
         }
+        if targets.isEmpty {
+            targets = suggestions?.subnets.first ?? ""
+        }
+    }
+
+    private func loadCredentials() async {
+        guard let client = session.client else { return }
+        credentials = (try? await client.get("/credentials")) ?? []
     }
 }
 
-// MARK: - Ligne
+// MARK: - Lignes
 
 private struct ResultRow: View {
     let result: DiscoveryResult
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: result.isKnown ? "checkmark.circle.fill" : result.kind.symbol)
-                .foregroundStyle(result.isKnown ? Palette.ok : Palette.warn)
-                .imageScale(.small)
-                .frame(width: 22)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: result.isKnown ? "checkmark.circle.fill" : result.kind.symbol)
+                    .foregroundStyle(result.isKnown ? Palette.ok : Palette.warn)
+                    .imageScale(.small)
+                    .frame(width: 22)
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(result.displayName)
-                    .font(.subheadline)
-                    .lineLimit(1)
-                Text([result.address == result.displayName ? nil : result.address,
-                      "vue \(Format.ago(result.seenAt))"]
-                    .compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(result.displayName)
+                        .font(.subheadline)
+                        .lineLimit(1)
+                    Text([result.address == result.displayName ? nil : result.address,
+                          result.isTailscale ? "Tailscale" : nil,
+                          "vue \(Format.ago(result.seenAt))"]
+                        .compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
 
-                let roles = WellKnownPort.labels(for: result.openPorts)
-                if !roles.isEmpty {
-                    HStack(spacing: 4) {
-                        // « Générique » n'apprend rien et pousse les rôles hors
-                        // champ : ce sont eux qui disent ce qu'est la machine.
-                        if result.kind != .generic {
-                            TagChip(text: result.kind.label, symbol: result.kind.symbol)
-                        }
-                        ForEach(roles.prefix(3), id: \.self) { TagChip(text: $0) }
-                    }
-                    .lineLimit(1)
+                Spacer(minLength: 6)
+
+                if !result.openPorts.isEmpty {
+                    Text(Format.plural(result.openPorts.count, "port"))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
                 }
             }
 
-            Spacer(minLength: 6)
-
-            if !result.openPorts.isEmpty {
-                Text(Format.plural(result.openPorts.count, "port"))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+            let roles = WellKnownPort.labels(for: result.openPorts)
+            if !roles.isEmpty {
+                HStack(spacing: 4) {
+                    // « Générique » n'apprend rien et pousse les rôles hors
+                    // champ : ce sont eux qui disent ce qu'est la machine.
+                    if result.kind != .generic {
+                        TagChip(text: result.kind.label, symbol: result.kind.symbol)
+                    }
+                    ForEach(roles.prefix(3), id: \.self) { TagChip(text: $0) }
+                }
+                .lineLimit(1)
             }
+
+            EvidenceList(lines: result.evidenceLines)
         }
         .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
     }
 }
 
-// MARK: - Balayage
-
-private struct ScanSheet: View {
-    let suggestions: DiscoverySuggestions
-    let onScan: (DiscoveryScanPayload) async throws -> Void
-
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var targets = ""
-    @State private var usesAllPorts = false
-    @State private var isRunning = false
-    @State private var error: APIError?
+private struct CandidateRow: View {
+    let candidate: DiscoveryCandidate
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("192.168.1.0/24", text: $targets)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.callout.monospaced())
-                } header: {
-                    Text("Cibles")
-                } footer: {
-                    Text("Un CIDR, une adresse ou une plage — plusieurs valeurs séparées par des virgules.")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: candidate.kind.symbol)
+                    .foregroundStyle(Color.accentColor)
+                    .imageScale(.small)
+                    .frame(width: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(candidate.displayName)
+                        .font(.subheadline)
+                    Text(candidate.openPorts.isEmpty
+                         ? candidate.address
+                         : "\(candidate.address) · \(candidate.openPorts.map(String.init).joined(separator: ", "))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
+            }
+            EvidenceList(lines: candidate.evidenceLines)
+        }
+        .padding(.vertical, 2)
+    }
+}
 
-                if !suggestions.subnets.isEmpty {
-                    Section("Proposés") {
-                        ForEach(suggestions.subnets, id: \.self) { subnet in
-                            Button {
-                                targets = subnet
-                            } label: {
-                                HStack {
-                                    Label(subnet, systemImage: "network")
-                                        .font(.callout.monospaced())
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    if targets == subnet {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(.tint)
-                                    }
-                                }
-                            }
-                            .buttonStyle(.plain)
+/// Les preuves relevées par le balayage : bannière SSH, titres HTTP, ports connus.
+private struct EvidenceList: View {
+    let lines: [DiscoveryEvidence]
+
+    var body: some View {
+        if !lines.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(lines) { line in
+                    HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: line.symbol)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 14)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(line.label)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Text(line.value)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
                         }
                     }
                 }
-
-                Section {
-                    Toggle("Tous les ports connus", isOn: $usesAllPorts)
-                } footer: {
-                    Text(usesAllPorts
-                         ? "\(suggestions.ports.count) ports testés par adresse : plus complet, plus lent."
-                         : "Le serveur choisit sa liste de ports par défaut.")
-                }
-
-                if let error {
-                    Section {
-                        Text(error.message)
-                            .font(.footnote)
-                            .foregroundStyle(Palette.danger)
-                    }
-                }
             }
-            .navigationTitle("Balayage")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Annuler") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Lancer") { Task { await run() } }
-                        .disabled(cleanTargets.isEmpty || isRunning)
-                }
-            }
-            .onAppear {
-                if targets.isEmpty { targets = suggestions.subnets.first ?? "" }
-            }
-        }
-    }
-
-    private var cleanTargets: String {
-        targets.trimmingCharacters(in: .whitespaces)
-    }
-
-    private func run() async {
-        isRunning = true
-        defer { isRunning = false }
-        do {
-            try await onScan(DiscoveryScanPayload(
-                targets: cleanTargets,
-                ports: usesAllPorts ? suggestions.ports : nil))
-            dismiss()
-        } catch let apiError as APIError {
-            error = apiError
-        } catch {
-            self.error = APIError.transport(error)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
@@ -345,6 +446,7 @@ private struct ScanSheet: View {
 
 private struct AdoptSheet: View {
     let result: DiscoveryResult
+    let credentials: [Credential]
     let onAdopt: (DiscoveryAdoptPayload) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -353,6 +455,8 @@ private struct AdoptSheet: View {
     @State private var kind: HostKind = .linux
     @State private var port = ""
     @State private var category = ""
+    @State private var tags = ""
+    @State private var credentialID: Int?
     @State private var isSaving = false
     @State private var error: APIError?
 
@@ -363,13 +467,15 @@ private struct AdoptSheet: View {
                     LabeledValue(label: "Adresse", value: result.address, monospaced: true)
                     if !result.openPorts.isEmpty {
                         LabeledValue(label: "Ports ouverts",
-                                     value: result.openPorts.map(String.init)
-                                        .joined(separator: ", "),
+                                     value: result.openPorts.map(String.init).joined(separator: ", "),
                                      monospaced: true)
                     }
                     let roles = WellKnownPort.labels(for: result.openPorts)
                     if !roles.isEmpty {
                         LabeledValue(label: "Semble être", value: roles.joined(separator: ", "))
+                    }
+                    ForEach(result.evidenceLines) { line in
+                        LabeledValue(label: line.label, value: line.value, monospaced: true)
                     }
                 } header: {
                     Text("Ce qui a été trouvé")
@@ -387,12 +493,29 @@ private struct AdoptSheet: View {
                     TextField("Port (\(kind.defaultPort) par défaut)", text: $port)
                         .keyboardType(.numberPad)
                     TextField("Catégorie (facultative)", text: $category)
+                    TextField("Étiquettes (séparées par des virgules)", text: $tags)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                 }
 
                 Section {
-                    Text("Les identifiants se règlent ensuite depuis la fiche de la machine, ou dans la console web : l'adoption ne fait que déclarer l'hôte.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    if matchingCredentials.isEmpty {
+                        Text("Aucun identifiant compatible dans le coffre — l'hôte sera créé sans identifiant, à rattacher plus tard.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Picker("Identifiant", selection: $credentialID) {
+                            Text("Aucun").tag(Int?.none)
+                            ForEach(matchingCredentials) { credential in
+                                Text("\(credential.name) · \(credential.kind.label)")
+                                    .tag(Int?.some(credential.id))
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Identifiant")
+                } footer: {
+                    Text(credentialFooter)
                 }
 
                 if let error {
@@ -421,7 +544,25 @@ private struct AdoptSheet: View {
         }
     }
 
+    /// Identifiants du coffre compatibles avec le type choisi.
+    private var matchingCredentials: [Credential] {
+        let wanted = kind.acceptedCredentialKinds
+        guard !wanted.isEmpty else { return credentials }
+        return credentials.filter { wanted.contains($0.kind) }
+    }
+
     private var cleanName: String { name.trimmingCharacters(in: .whitespaces) }
+
+    private var credentialFooter: String {
+        let hint = kind.credentialHint.map { " (\($0.lowercased()))" } ?? ""
+        return "Seuls les identifiants utilisables pour ce type de machine sont proposés\(hint)."
+    }
+
+    private var parsedTags: [String] {
+        tags.split(whereSeparator: { ",;\n ".contains($0) })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
 
     private func save() async {
         isSaving = true
@@ -432,6 +573,8 @@ private struct AdoptSheet: View {
                 name: cleanName,
                 kind: kind.rawValue,
                 port: Int(port.trimmingCharacters(in: .whitespaces)),
+                credential_id: credentialID,
+                tags: parsedTags,
                 category: category.trimmingCharacters(in: .whitespaces).isEmpty
                     ? nil : category.trimmingCharacters(in: .whitespaces)))
             dismiss()

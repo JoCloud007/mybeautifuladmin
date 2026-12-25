@@ -15,6 +15,13 @@ struct UpdatesView: View {
     @State private var runner = ActionRunner()
     @State private var inspected: UpdateActivity.Entry?
 
+    /// Sélection par lot : les trois découpes qui servent vraiment — tout, ce
+    /// qui est en retard, ce qui porte un correctif de sécurité.
+    @State private var pickedHosts: Set<Int> = []
+    @State private var pickedStacks: Set<String> = []
+    @State private var showsSynologyPage = false
+    @AppStorage("mba.upd.tags") private var tagFilterRaw = "[]"
+
     var body: some View {
         List {
             if let error = state.error, state.value != nil {
@@ -24,6 +31,7 @@ struct UpdatesView: View {
 
             if let overview = state.value {
                 summarySection(overview.summary)
+                tagFilterSection(overview)
 
                 switch tab {
                 case .hosts: hostsTab(overview)
@@ -59,6 +67,9 @@ struct UpdatesView: View {
         .sheet(item: $inspected) { entry in
             ActivityDetailSheet(entry: entry)
         }
+        // La page Synology montre le NAS lui-même (disques, partages, volumes) :
+        // les mises à jour n'en sont qu'un angle.
+        .navigationDestination(isPresented: $showsSynologyPage) { SynologyView() }
         .actionResult(runner)
     }
 
@@ -80,12 +91,25 @@ struct UpdatesView: View {
                     StatTile(value: "\(summary.rebootRequired)", label: "Redémarrages",
                              symbol: "arrow.clockwise.circle",
                              tint: summary.rebootRequired > 0 ? Palette.warn : Palette.ok)
+                    StatTile(value: "\(summary.stacks)", label: "Piles Docker",
+                             symbol: "square.stack.3d.up", tint: .accentColor,
+                             trailing: summary.floatingImages > 0
+                                 ? "\(summary.floatingImages) :latest" : nil)
                     StatTile(value: "\(summary.synoPackages + summary.dsmPending)",
                              label: "Paquets NAS",
                              symbol: "externaldrive.connected.to.line.below",
                              tint: summary.synoPackages + summary.dsmPending > 0
                                  ? Palette.warn : Palette.ok,
                              trailing: summary.dsmPending > 0 ? "dont DSM" : nil)
+                    // Une image `:latest` ne dit pas ce qui tourne : le compteur
+                    // est là pour ça, à côté des piles qu'il concerne.
+                    StatTile(value: "\(summary.floatingImages)", label: "Images :latest",
+                             symbol: "arrow.up.circle",
+                             tint: summary.floatingImages > 0 ? Palette.warn : .secondary,
+                             trailing: summary.floatingImages > 0 ? "à tirer" : nil)
+                    StatTile(value: "\(summary.autoUpdates)/\(summary.hosts)",
+                             label: "Mise à jour auto",
+                             symbol: "checkmark.circle")
                 }
 
                 if let running = activity?.running, running > 0 {
@@ -118,11 +142,61 @@ struct UpdatesView: View {
         .listRowBackground(Color.clear)
     }
 
+    // MARK: - Filtre par étiquette
+
+    /// Les étiquettes réellement portées par ce qui a du retard : c'est la
+    /// découpe qu'on utilise pour traiter un lot (« les NAS », « la prod »).
+    @ViewBuilder
+    private func tagFilterSection(_ overview: UpdateOverview) -> some View {
+        let tags = tagCounts(overview)
+        if !tags.isEmpty {
+            Section {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(tags) { entry in
+                            let isOn = tagFilter.contains(entry.tag)
+                            Button {
+                                toggleTag(entry.tag)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "tag").imageScale(.small)
+                                    Text(entry.tag)
+                                    Text("\(entry.count)").foregroundStyle(.tertiary)
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(isOn ? Color.accentColor : .secondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(isOn
+                                            ? Color.accentColor.opacity(0.18)
+                                            : Color(.secondarySystemGroupedBackground),
+                                            in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if !tagFilter.isEmpty {
+                            Button("Effacer") { tagFilterRaw = "[]" }
+                                .font(.caption.weight(.medium))
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.tint)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .scrollClipDisabled()
+                .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
+            }
+            .listRowBackground(Color.clear)
+        }
+    }
+
     // MARK: - Machines
 
     @ViewBuilder
     private func hostsTab(_ overview: UpdateOverview) -> some View {
-        let visible = overview.hosts.filter { $0.matches(normalizedSearch) }
+        let visible = sortedHosts(overview.hosts.filter {
+            $0.matches(normalizedSearch) && keepsTags($0.tags)
+        })
         let pending = visible.filter { !$0.isUpToDate }
         let current = visible.filter(\.isUpToDate)
 
@@ -131,29 +205,19 @@ struct UpdatesView: View {
                 EmptyState(title: overview.hosts.isEmpty ? "Aucune machine à suivre" : "Aucun résultat",
                            message: overview.hosts.isEmpty
                                ? "Seules les machines que MBA sait mettre à jour, ou qui ont du retard, apparaissent ici."
-                               : "Aucune machine ne correspond à « \(search) ».",
+                               : isFiltering
+                                   ? "Aucune machine ne correspond aux filtres actifs."
+                                   : "Aucune machine ne correspond à « \(search) ».",
                            symbol: "checkmark.circle")
                     .listRowBackground(Color.clear)
             }
         } else {
+            hostSelectionBar(visible, pending: pending)
+
             if !pending.isEmpty {
                 Section {
                     ForEach(pending) { host in
-                        UpdateHostRow(host: host)
-                            .swipeActions(edge: .trailing) {
-                                if host.canRebootNow {
-                                    Button("Redémarrer", systemImage: "arrow.clockwise") {
-                                        confirmReboot([host])
-                                    }
-                                    .tint(Palette.danger)
-                                }
-                                if host.canUpgradeNow {
-                                    Button("Mettre à jour", systemImage: "arrow.down.circle") {
-                                        confirmUpgrade([host])
-                                    }
-                                    .tint(.accentColor)
-                                }
-                            }
+                        hostRow(host)
                     }
                 } header: {
                     let eligible = pending.filter(\.canUpgradeNow)
@@ -167,53 +231,126 @@ struct UpdatesView: View {
                         }
                     }
                 } footer: {
-                    Text("Balaie une machine pour la mettre à jour ou la redémarrer. MBA applique les correctifs deux machines à la fois.")
+                    Text("Touche une machine pour la cocher, ou balaie-la pour agir sur elle seule. MBA applique les correctifs deux machines à la fois.")
                 }
             }
 
             if !current.isEmpty {
                 Section("À jour · \(current.count)") {
                     ForEach(current) { host in
-                        UpdateHostRow(host: host)
-                            .swipeActions(edge: .trailing) {
-                                if host.canRebootNow {
-                                    Button("Redémarrer", systemImage: "arrow.clockwise") {
-                                        confirmReboot([host])
-                                    }
-                                    .tint(Palette.danger)
-                                }
-                            }
+                        hostRow(host)
                     }
                 }
             }
         }
     }
 
+    private func hostRow(_ host: UpdateHost) -> some View {
+        let picked = pickedHosts.contains(host.id)
+        return Button {
+            togglePick(host)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(picked ? Color.accentColor : .secondary)
+                    .imageScale(.medium)
+                UpdateHostRow(host: host)
+            }
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .trailing) {
+            if host.canRebootNow {
+                Button("Redémarrer", systemImage: "arrow.clockwise") {
+                    confirmReboot([host])
+                }
+                .tint(Palette.danger)
+            }
+            if host.canUpgradeNow {
+                Button("Mettre à jour", systemImage: "arrow.down.circle") {
+                    confirmUpgrade([host])
+                }
+                .tint(.accentColor)
+            }
+        }
+    }
+
+    /// Les trois découpes utiles, et les deux actions de lot.
+    @ViewBuilder
+    private func hostSelectionBar(_ visible: [UpdateHost], pending: [UpdateHost]) -> some View {
+        let selectable = visible.filter(\.canUpgradeNow)
+        let risky = visible.filter { $0.securityUpdates > 0 && $0.canUpgradeNow }
+        let picked = visible.filter { pickedHosts.contains($0.id) }
+        let allPicked = !selectable.isEmpty && selectable.allSatisfy { pickedHosts.contains($0.id) }
+
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    chip(allPicked ? "Rien" : "Tout (\(selectable.count))",
+                         isOn: allPicked) {
+                        pickedHosts = allPicked ? [] : Set(selectable.map(\.id))
+                    }
+                    chip("En retard (\(selectable.count))", isOn: false) {
+                        pickedHosts = Set(selectable.map(\.id))
+                    }
+                    .disabled(selectable.isEmpty)
+                    chip("Sécurité (\(risky.count))", isOn: false, tint: Palette.danger) {
+                        pickedHosts = Set(risky.map(\.id))
+                    }
+                    .disabled(risky.isEmpty)
+                }
+                .padding(.vertical, 2)
+            }
+            .scrollClipDisabled()
+
+            HStack(spacing: 10) {
+                Text(picked.isEmpty ? "Aucune sélection" : Format.plural(picked.count, "machine sélectionnée", "machines sélectionnées"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button("Redémarrer", systemImage: "arrow.clockwise") {
+                    confirmReboot(picked.filter(\.canRebootNow))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(picked.isEmpty)
+                Button("Mettre à jour", systemImage: "arrow.down.circle") {
+                    confirmUpgrade(picked.filter(\.canUpgradeNow))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(picked.filter(\.canUpgradeNow).isEmpty)
+            }
+        } footer: {
+            Text("\(Format.plural(pending.count, "machine")) en retard sur cette vue. La sélection ne porte que sur les machines filtrables.")
+        }
+        .listRowBackground(Color.clear)
+    }
+
     // MARK: - Piles Docker
 
     @ViewBuilder
     private func stacksTab(_ overview: UpdateOverview) -> some View {
-        let visible = overview.stacks.filter { $0.matches(normalizedSearch) }
+        let visible = sortedStacks(overview.stacks.filter {
+            $0.matches(normalizedSearch) && keepsTags($0.tags)
+        })
         if visible.isEmpty {
             Section {
                 EmptyState(title: overview.stacks.isEmpty ? "Aucune pile Compose" : "Aucun résultat",
                            message: overview.stacks.isEmpty
                                ? "Les piles apparaissent dès qu'un hôte Docker expose des conteneurs portant un projet Compose."
-                               : "Aucune pile ne correspond à « \(search) ».",
+                               : isFiltering
+                                   ? "Aucune pile ne correspond aux filtres actifs."
+                                   : "Aucune pile ne correspond à « \(search) ».",
                            symbol: "shippingbox")
                     .listRowBackground(Color.clear)
             }
         } else {
+            stackSelectionBar(visible)
+
             ForEach(groupedStacks(visible), id: \.host) { group in
                 Section {
                     ForEach(group.stacks) { stack in
-                        StackRow(stack: stack)
-                            .swipeActions(edge: .trailing) {
-                                Button("Mettre à jour", systemImage: "arrow.down.circle") {
-                                    confirmStacks([stack])
-                                }
-                                .tint(.accentColor)
-                            }
+                        stackRow(stack)
                     }
                 } header: {
                     HStack {
@@ -228,10 +365,79 @@ struct UpdatesView: View {
         }
     }
 
+    private func stackRow(_ stack: ComposeStack) -> some View {
+        let picked = pickedStacks.contains(stack.id)
+        return Button {
+            togglePick(stack)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(picked ? Color.accentColor : .secondary)
+                StackRow(stack: stack)
+            }
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .trailing) {
+            Button("Mettre à jour", systemImage: "arrow.down.circle") {
+                confirmStacks([stack])
+            }
+            .tint(.accentColor)
+        }
+    }
+
+    /// Sélection transversale : `POST /updates/stacks` accepte des cibles de
+    /// plusieurs hôtes, la barre ne se limite donc pas au groupe affiché.
+    @ViewBuilder
+    private func stackSelectionBar(_ visible: [ComposeStack]) -> some View {
+        let floating = visible.filter { $0.floating > 0 }
+        let picked = visible.filter { pickedStacks.contains($0.id) }
+        let allPicked = !visible.isEmpty && visible.allSatisfy { pickedStacks.contains($0.id) }
+
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    chip(allPicked ? "Rien" : "Tout (\(visible.count))", isOn: allPicked) {
+                        pickedStacks = allPicked ? [] : Set(visible.map(\.id))
+                    }
+                    chip("Images :latest (\(floating.count))", isOn: false, tint: Palette.warn) {
+                        pickedStacks = Set(floating.map(\.id))
+                    }
+                    .disabled(floating.isEmpty)
+                }
+                .padding(.vertical, 2)
+            }
+            .scrollClipDisabled()
+
+            HStack(spacing: 10) {
+                Text(picked.isEmpty
+                     ? "Aucune sélection"
+                     : Format.plural(picked.count, "pile sélectionnée", "piles sélectionnées"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button("compose pull && up -d", systemImage: "arrow.down.circle") {
+                    confirmStacks(picked)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(picked.isEmpty)
+            }
+        } footer: {
+            Text("Les piles sélectionnées peuvent appartenir à plusieurs machines : MBA traite une pile à la fois par hôte.")
+        }
+        .listRowBackground(Color.clear)
+    }
+
     // MARK: - NAS Synology
 
     @ViewBuilder
     private func synologyTab(_ overview: UpdateOverview) -> some View {
+        let visible = overview.synology.filter {
+            keepsTags($0.tags) && (normalizedSearch.isEmpty
+                || $0.name.lowercased().contains(normalizedSearch)
+                || $0.tags.contains { $0.lowercased().contains(normalizedSearch) }
+                || $0.packages.contains { $0.name.lowercased().contains(normalizedSearch) })
+        }
         if overview.synology.isEmpty {
             Section {
                 EmptyState(title: "Aucun NAS Synology",
@@ -239,8 +445,15 @@ struct UpdatesView: View {
                            symbol: "externaldrive.connected.to.line.below")
                     .listRowBackground(Color.clear)
             }
+        } else if visible.isEmpty {
+            Section {
+                EmptyState(title: "Aucun résultat",
+                           message: "Aucun NAS ne correspond à « \(search) » ni aux étiquettes filtrées.",
+                           symbol: "externaldrive.connected.to.line.below")
+                    .listRowBackground(Color.clear)
+            }
         } else {
-            ForEach(overview.synology) { entry in
+            ForEach(visible) { entry in
                 Section {
                     if let error = entry.error {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -263,13 +476,34 @@ struct UpdatesView: View {
                         }
                     }
                 } header: {
-                    HStack {
-                        Text(entry.name)
-                        Spacer()
-                        if !entry.packages.isEmpty {
-                            Button("Tout mettre à jour") { confirmSynologyPackages(entry) }
-                                .font(.caption.weight(.semibold))
-                                .textCase(nil)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(entry.name)
+                            Spacer()
+                            if !entry.packages.isEmpty {
+                                Button("Tout mettre à jour") { confirmSynologyPackages(entry) }
+                                    .font(.caption.weight(.semibold))
+                                    .textCase(nil)
+                            }
+                            // La page Synology montre le NAS lui-même ; les
+                            // mises à jour n'en sont qu'un angle.
+                            Button("Page Synology", systemImage: "arrow.up.right.square") {
+                                showsSynologyPage = true
+                            }
+                            .font(.caption.weight(.semibold))
+                            .textCase(nil)
+                        }
+                        if !entry.tags.isEmpty {
+                            HStack(spacing: 4) {
+                                ForEach(entry.tags, id: \.self) { tag in
+                                    Button {
+                                        toggleTag(tag)
+                                    } label: {
+                                        TagChip(text: tag, symbol: "tag")
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
                         }
                     }
                 }
@@ -394,10 +628,94 @@ struct UpdatesView: View {
         }
     }
 
-    // MARK: - Réseau
+    // MARK: - Filtres et tri
 
     private var normalizedSearch: String {
         search.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    private var tagFilter: Set<String> { Set(decodeList(tagFilterRaw)) }
+
+    private var isFiltering: Bool {
+        !normalizedSearch.isEmpty || !tagFilter.isEmpty
+    }
+
+    private func keepsTags(_ tags: [String]) -> Bool {
+        let filter = tagFilter
+        return filter.isEmpty || filter.contains { tags.contains($0) }
+    }
+
+    private func toggleTag(_ tag: String) {
+        var tags = tagFilter
+        if tags.contains(tag) { tags.remove(tag) } else { tags.insert(tag) }
+        tagFilterRaw = encodeList(Array(tags))
+    }
+
+    private func togglePick(_ host: UpdateHost) {
+        if pickedHosts.contains(host.id) { pickedHosts.remove(host.id) } else { pickedHosts.insert(host.id) }
+    }
+
+    private func togglePick(_ stack: ComposeStack) {
+        if pickedStacks.contains(stack.id) { pickedStacks.remove(stack.id) } else { pickedStacks.insert(stack.id) }
+    }
+
+    private func tagCounts(_ overview: UpdateOverview) -> [UpdateTagCount] {
+        let carried = overview.hosts.map(\.tags) + overview.stacks.map(\.tags) + overview.synology.map(\.tags)
+        var counts: [String: Int] = [:]
+        for tags in carried {
+            for tag in tags { counts[tag, default: 0] += 1 }
+        }
+        return counts.map { UpdateTagCount(tag: $0.key, count: $0.value) }
+            .sorted { first, second in
+                first.count != second.count ? first.count > second.count : first.tag < second.tag
+            }
+    }
+
+    /// Le retard le plus lourd en tête : correctifs de sécurité, puis volume,
+    /// puis redémarrage en attente — et le nom pour départager.
+    private func sortedHosts(_ hosts: [UpdateHost]) -> [UpdateHost] {
+        hosts.sorted { first, second in
+            if first.securityUpdates != second.securityUpdates {
+                return first.securityUpdates > second.securityUpdates
+            }
+            if first.updates != second.updates { return first.updates > second.updates }
+            if first.rebootRequired != second.rebootRequired { return first.rebootRequired }
+            return first.name.localizedStandardCompare(second.name) == .orderedAscending
+        }
+    }
+
+    private func sortedStacks(_ stacks: [ComposeStack]) -> [ComposeStack] {
+        stacks.sorted { first, second in
+            if first.floating != second.floating { return first.floating > second.floating }
+            return first.project.localizedStandardCompare(second.project) == .orderedAscending
+        }
+    }
+
+    private func chip(_ label: String, isOn: Bool, tint: Color? = nil,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(isOn ? Color.accentColor : (tint ?? .secondary))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(isOn ? Color.accentColor.opacity(0.18)
+                            : Color(.secondarySystemGroupedBackground),
+                            in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func decodeList(_ raw: String) -> [String] {
+        guard let data = raw.data(using: .utf8),
+              let values = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return values
+    }
+
+    private func encodeList(_ values: [String]) -> String {
+        guard let data = try? JSONEncoder().encode(values.sorted()),
+              let text = String(data: data, encoding: .utf8) else { return "[]" }
+        return text
     }
 
     private func groupedStacks(
@@ -428,6 +746,14 @@ struct UpdatesView: View {
         guard let client = session.client else { return }
         activity = (try? await client.get("/updates/activity")) ?? activity
     }
+}
+
+/// Une étiquette et le nombre d'entrées qui la portent, dans la vue Mises à jour.
+private struct UpdateTagCount: Identifiable {
+    let tag: String
+    let count: Int
+
+    var id: String { tag }
 }
 
 enum UpdateTab: String, CaseIterable, Identifiable {
@@ -487,6 +813,10 @@ private struct UpdateHostRow: View {
                         TagChip(text: "hors gestion", symbol: "hand.raised")
                     }
                 }
+
+                if !host.tags.isEmpty {
+                    TagRow(tags: host.tags)
+                }
             }
 
             Spacer(minLength: 6)
@@ -531,6 +861,9 @@ private struct StackRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if !stack.tags.isEmpty {
+                    TagRow(tags: stack.tags)
+                }
             }
 
             Spacer(minLength: 6)
@@ -544,6 +877,27 @@ private struct StackRow: View {
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// Étiquettes d'une ligne. Elles ne sont pas des boutons : noyées dans une ligne
+/// déjà cliquable, elles n'auraient pas le geste — le filtre vit dans la barre
+/// d'étiquettes, en tête de vue.
+private struct TagRow: View {
+    let tags: [String]
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(tags.prefix(3), id: \.self) { tag in
+                TagChip(text: tag, symbol: "tag")
+            }
+            if tags.count > 3 {
+                Text("+\(tags.count - 3)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .lineLimit(1)
     }
 }
 

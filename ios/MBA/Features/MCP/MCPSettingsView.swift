@@ -229,15 +229,21 @@ private struct PolicyRow: View {
                         .lineLimit(1)
                 }
 
-                HStack(spacing: 5) {
-                    if policy.readOnly {
-                        StatusBadge(text: "Read-only", color: Palette.warn, symbol: "lock")
-                    } else {
-                        let domainCount = restrictionDomains(policy).count
-                        if domainCount > 0 {
-                            TagChip(text: "\(domainCount) domaines")
+                if policy.readOnly {
+                    StatusBadge(text: "Read-only", color: Palette.warn, symbol: "lock")
+                } else {
+                    // Un compteur par domaine : « Hôtes 5/6 (1 bloqué) » dit en
+                    // un coup d'œil ce que l'assistant IA peut faire ou non.
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(MCPRestrictionGroup.allCases) { group in
+                                let counts = group.counts(in: policy.restrictions)
+                                TagChip(text: group.counterLabel(counts))
+                            }
                         }
+                        .padding(.vertical, 1)
                     }
+                    .scrollClipDisabled()
                 }
 
                 if let updated = policy.updatedAt {
@@ -252,13 +258,6 @@ private struct PolicyRow: View {
         .padding(.vertical, 2)
         .opacity(policy.enabled ? 1 : 0.55)
         .accessibilityElement(children: .combine)
-    }
-
-    private func restrictionDomains(_ policy: MCPPolicy) -> [String] {
-        policy.restrictions.keys.filter { key in
-            guard let items = policy.restrictions[key] else { return false }
-            return items.contains(where: { $0.value == false })
-        }
     }
 }
 
@@ -394,6 +393,21 @@ private enum MCPRestrictionGroup: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     var key: String { rawValue }
+
+    /// Ce que la policy autorise dans ce domaine : tout ce qui n'est pas
+    /// explicitement `false` est permis.
+    func counts(in restrictions: [String: [String: Bool]]) -> (allowed: Int, total: Int, blocked: Int) {
+        let stored = restrictions[key] ?? [:]
+        let items = self.items
+        let blocked = items.filter { stored[$0.key] == false }.count
+        return (allowed: items.count - blocked, total: items.count, blocked: blocked)
+    }
+
+    func counterLabel(_ counts: (allowed: Int, total: Int, blocked: Int)) -> String {
+        var text = "\(label) \(counts.allowed)/\(counts.total)"
+        if counts.blocked > 0 { text += " · \(counts.blocked) bloqué\(counts.blocked > 1 ? "s" : "")" }
+        return text
+    }
 
     var label: String {
         switch self {

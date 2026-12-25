@@ -30,6 +30,8 @@ struct Schedule: Codable, Identifiable, Hashable, Sendable {
     var lastStatus: String?
     var lastOutput: String?
     var createdAt: Date?
+    /// Paramètres de l'action — `service`, `container`, `mode`, `targets`, `command`.
+    var params: [String: JSONValue]
     /// Résolu par le serveur : nombre de machines réellement visées.
     var targets: Int
     var targetNames: [String]
@@ -38,7 +40,7 @@ struct Schedule: Codable, Identifiable, Hashable, Sendable {
     var summary: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, action, cron, enabled, running, targets
+        case id, name, action, cron, enabled, running, targets, params
         case targetKind = "target_kind"
         case targetValue = "target_value"
         case nextRun = "next_run"
@@ -70,6 +72,15 @@ struct Schedule: Codable, Identifiable, Hashable, Sendable {
         targetNames = (try? c.decode([String].self, forKey: .targetNames)) ?? []
         targetValues = (try? c.decode([String].self, forKey: .targetValues)) ?? []
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        params = (try? c.decode([String: JSONValue].self, forKey: .params)) ?? [:]
+    }
+
+    /// Cibles telles que la base les stocke : une chaîne séparée par des virgules.
+    var targetList: [String] {
+        (targetValue ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
     }
 
     var scheduleAction: ScheduleAction { ScheduleAction(rawValue: action) ?? .command }
@@ -196,12 +207,15 @@ struct SchedulePreview: Codable, Sendable {
 }
 
 /// Corps de `POST /schedules` et `POST /schedules/preview`.
+///
+/// `params` porte des valeurs hétérogènes : une chaîne pour `service`,
+/// `container`, `mode` ou `command`, un tableau pour `targets` (purge Docker).
 struct SchedulePayload: Encodable, Sendable {
     var name: String
     var action: String
     var targetKind: String
     var targetValue: String?
-    var params: [String: String]
+    var params: [String: JSONValue]
     var cron: String
     var enabled: Bool
 
@@ -212,15 +226,76 @@ struct SchedulePayload: Encodable, Sendable {
     }
 }
 
-/// Corps de `PATCH /schedules/{id}` — tout est optionnel, seul ce qui change
-/// est envoyé.
+/// Corps de `PATCH /schedules/{id}`.
+///
+/// Complet à dessein : l'écran d'édition envoie tout ce qu'il affiche, le
+/// serveur n'applique que ce qui diffère. Un champ `nil` est omis du JSON.
 struct SchedulePatch: Encodable, Sendable {
-    var enabled: Bool?
-    var cron: String?
-    var name: String?
+    var name: String? = nil
+    var action: String? = nil
+    var targetKind: String? = nil
+    var targetValue: String? = nil
+    var params: [String: JSONValue]? = nil
+    var cron: String? = nil
+    var enabled: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case enabled, cron, name
+        case name, action, params, cron, enabled
+        case targetKind = "target_kind"
+        case targetValue = "target_value"
+    }
+}
+
+/// Symboles des cibles de purge, pour le formulaire du planificateur.
+///
+/// Les cibles elles-mêmes sont `PruneTarget` (cf. `Container.swift`) : la purge
+/// d'une planification et la purge manuelle d'un hôte purgent la même chose.
+extension PruneTarget {
+    var symbol: String {
+        switch self {
+        case .containers: "shippingbox"
+        case .images: "square.stack.3d.down.right"
+        case .imagesAll: "square.stack.3d.up"
+        case .volumes: "externaldrive"
+        case .networks: "network"
+        case .buildCache: "hammer"
+        }
+    }
+}
+
+/// Opération d'une action `service` ou `container`.
+enum ScheduleOperation: String, CaseIterable, Identifiable, Sendable {
+    case restart, reload, start, stop
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .restart: "Redémarrer"
+        case .reload: "Recharger"
+        case .start: "Démarrer"
+        case .stop: "Arrêter"
+        }
+    }
+
+    /// `reload` n'existe que pour systemd : Docker ne connaît pas « recharger ».
+    static func choices(for action: ScheduleAction) -> [ScheduleOperation] {
+        action == .service ? [.restart, .reload, .start, .stop] : [.restart, .start, .stop]
+    }
+}
+
+/// Mise en forme relative d'une échéance — « dans 3 h » se lit mieux que la date.
+enum ScheduleCountdown {
+    static func label(for date: Date?, now: Date = .now) -> String {
+        guard let date else { return "aucune échéance" }
+        let delta = date.timeIntervalSince(now)
+        if delta <= 0 { return "échéance imminente" }
+        let minutes = Int(delta / 60)
+        if minutes < 1 { return "dans moins d'une minute" }
+        if minutes < 60 { return "dans \(Format.plural(minutes, "minute"))" }
+        let hours = minutes / 60
+        if hours < 24 { return "dans \(Format.plural(hours, "heure"))" }
+        return "dans \(Format.plural(hours / 24, "jour"))"
     }
 }
 

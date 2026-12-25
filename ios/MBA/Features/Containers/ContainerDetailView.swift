@@ -17,9 +17,11 @@ struct ContainerDetailView: View {
             LazyVStack(alignment: .leading, spacing: Metrics.sectionSpacing) {
                 summary
                 if container.isRunning { resources }
-                actions
+                actionsSection
                 identity
-                logSection
+                // Un invité Proxmox n'a ni journal Docker, ni shell, ni image à
+                // tirer : la section n'aurait affiché que « aucune sortie ».
+                if container.isDocker { logSection }
             }
             .padding(.horizontal)
             .padding(.bottom, Metrics.sectionSpacing)
@@ -94,10 +96,18 @@ struct ContainerDetailView: View {
         }
     }
 
-    private var actions: some View {
+    /// Un invité Proxmox se pilote par l'API Proxmox : « supprimer » n'y a pas
+    /// d'équivalent, la ligne est donc retirée plutôt que vouée à l'échec.
+    private var actions: [ContainerAction] {
+        container.isGuest
+            ? container.availableActions.filter { $0 != .remove }
+            : container.availableActions
+    }
+
+    private var actionsSection: some View {
         SectionBox("Actions", symbol: "bolt") {
             VStack(spacing: 8) {
-                ForEach(container.availableActions) { action in
+                ForEach(actions) { action in
                     Button {
                         run(action)
                     } label: {
@@ -109,7 +119,7 @@ struct ContainerDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(action == .remove ? Palette.danger : .primary)
-                    if action != container.availableActions.last { Divider() }
+                    if action != actions.last { Divider() }
                 }
 
                 if container.isDocker {
@@ -205,15 +215,28 @@ struct ContainerDetailView: View {
 
     private func run(_ action: ContainerAction) {
         guard let client = session.client else { return }
+        let hostID = container.hostID
+        let extID = container.extID
+        let label = action.label
+        let guest = guestBody(action)
+
+        // Un invité Proxmox n'existe pas dans l'API Docker : ses actions passent
+        // par `POST /hosts/{id}/guest`, avec son numéro et son type.
         let operation: @Sendable () async throws -> String? = {
+            if let guest {
+                let response = try await client.perform("/hosts/\(hostID)/guest", body: guest)
+                return response["detail"]?.stringValue ?? "\(label) transmis."
+            }
             let response = try await client.perform(
-                "/hosts/\(container.hostID)/containers/\(container.extID)/\(action.rawValue)")
-            return response["detail"]?.stringValue ?? "\(action.label) effectué."
+                "/hosts/\(hostID)/containers/\(extID)/\(action.rawValue)")
+            return response["detail"]?.stringValue ?? "\(label) effectué."
         }
 
         if action.isDestructive {
             runner.confirm("\(action.label) « \(container.name) »",
-                           message: action.confirmationMessage,
+                           message: action.confirmationMessage.isEmpty
+                               ? "L'opération interrompt le service rendu par cet invité."
+                               : action.confirmationMessage,
                            confirmLabel: action.label,
                            operation: operation)
         } else {
@@ -222,6 +245,23 @@ struct ContainerDetailView: View {
                 await onChange()
             }
         }
+    }
+
+    /// Traduction d'une action de conteneur en action Proxmox. `nil` signifie
+    /// « passer par l'API Docker » : c'est le cas de tout conteneur Docker.
+    private func guestBody(_ action: ContainerAction) -> GuestActionBody? {
+        guard container.isGuest, let vmid = container.guestVMID else { return nil }
+        let mapped: String
+        switch action {
+        case .start: mapped = "start"
+        case .stop: mapped = "stop"
+        case .restart: mapped = "reboot"
+        case .pause: mapped = "suspend"
+        case .unpause: mapped = "resume"
+        case .remove: return nil
+        }
+        return GuestActionBody(vmid: vmid, kind: container.kind, action: mapped,
+                               node: container.guestNode)
     }
 
     private func confirmPull() {

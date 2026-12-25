@@ -66,6 +66,10 @@ struct RemediationRule: Codable, Identifiable, Hashable, Sendable {
     var description: String?
     var trigger: String
     var action: String
+    /// Paramètres libres de la règle : le service à redémarrer, l'agent à
+    /// consulter, le code de constat visé, le seuil de disque. Leur forme
+    /// dépend du couple déclencheur/action, d'où le JSON brut.
+    var params: [String: JSONValue]
     var triggerLabel: String
     var actionLabel: String
     var scopeKind: String
@@ -82,7 +86,7 @@ struct RemediationRule: Codable, Identifiable, Hashable, Sendable {
     var stats: Stats
 
     enum CodingKeys: String, CodingKey {
-        case id, name, description, trigger, action, enabled, stats
+        case id, name, description, trigger, action, params, enabled, stats
         case triggerLabel = "trigger_label"
         case actionLabel = "action_label"
         case scopeKind = "scope_kind"
@@ -102,6 +106,7 @@ struct RemediationRule: Codable, Identifiable, Hashable, Sendable {
         description = try c.decodeIfPresent(String.self, forKey: .description)
         trigger = (try? c.decode(String.self, forKey: .trigger)) ?? ""
         action = (try? c.decode(String.self, forKey: .action)) ?? ""
+        params = (try? c.decode([String: JSONValue].self, forKey: .params)) ?? [:]
         triggerLabel = (try? c.decode(String.self, forKey: .triggerLabel)) ?? trigger
         actionLabel = (try? c.decode(String.self, forKey: .actionLabel)) ?? action
         scopeKind = (try? c.decode(String.self, forKey: .scopeKind)) ?? "all"
@@ -266,3 +271,7 @@ struct RemediationPayload: Encodable, Sendable {
 struct RemediationPatch: Encodable, Sendable {
     var enabled: Bool?
 }
+
+/// Le corps complet d'un `PATCH` de règle : le formulaire envoie tout ce qu'il
+/// porte, `null` explicite compris, pour que ce qui a été vidé le soit vraiment.
+typealias RemediationPatchBody = [String: JSONValue]

@@ -2,31 +2,44 @@ import SwiftUI
 import UIKit
 
 /// Affichage d'une session terminal, clavier compris.
+///
+/// L'écran sait aussi bien créer sa propre connexion (poussé depuis une fiche de
+/// machine) qu'en afficher une déjà ouverte par le magasin multi-sessions, qui
+/// la lui passe en `injected`.
 struct TerminalScreen: View {
     let hostID: Int
     let hostName: String
     var container: String?
     var resuming: TerminalSession?
+    /// Connexion pilotée par `TerminalSessionStore` : l'écran ne la ferme alors
+    /// jamais lui-même — détacher un onglet reste un geste explicite.
+    var injected: TerminalConnection? = nil
 
     @Environment(SessionStore.self) private var session
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var connection = TerminalConnection()
-    @State private var fontSize: Double = 10
-    @State private var ttl: TerminalTTL = .thirtyMinutes
+    @State private var ownedConnection = TerminalConnection()
     @State private var isKeyboardActive = false
     @State private var controlArmed = false
     @State private var showsClosureAlert = false
+    @State private var showsPrefs = false
 
     /// Marge de chaque côté du canevas, retirée du calcul des colonnes.
     private static let horizontalInset: CGFloat = 6
 
-    private var metrics: (width: Double, height: Double) {
-        let font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+    private var connection: TerminalConnection { injected ?? ownedConnection }
+    private var ownsConnection: Bool { injected == nil }
+    private var prefs: TerminalPrefs { TerminalPrefsStore.shared.prefs }
+
+    private var metrics: TerminalMetrics {
+        let prefs = self.prefs
+        let font = prefs.font(size: prefs.fontSize)
+        let boldFont = prefs.font(size: prefs.fontSize, bold: true)
         // « M » est la référence d'avance sur une police à pas fixe.
-        let width = ("M" as NSString).size(withAttributes: [.font: font]).width
-        return (width, font.lineHeight)
+        let width = Double(("M" as NSString).size(withAttributes: [.font: font]).width)
+        return TerminalMetrics(font: font, boldFont: boldFont, charWidth: width,
+                               lineHeight: Double(font.lineHeight) * prefs.lineSpacing)
     }
 
     var body: some View {
@@ -43,15 +56,25 @@ struct TerminalScreen: View {
         .toolbar(.hidden, for: .tabBar)
         .preferredColorScheme(.dark)
         .toolbar { toolbarContent }
+        .sheet(isPresented: $showsPrefs) { TerminalPrefsView() }
         .task {
             guard let profile = session.activeProfile else { return }
+            connection.emulator.setScrollbackLimit(prefs.scrollbackLines)
+            guard ownsConnection else { return }
             connection.connect(profile: profile, hostID: hostID, container: container,
-                               ttl: resuming == nil ? ttl : .thirtyMinutes,
+                               ttl: prefs.ttl,
                                resuming: resuming?.id)
         }
+        .onChange(of: prefs.scrollbackLines) { _, value in
+            connection.emulator.setScrollbackLimit(value)
+        }
+        .onChange(of: prefs.ttl) { _, value in
+            // `{t:'ttl'}` : le serveur recalcule la survie de la session.
+            connection.setTTL(value)
+        }
         .onDisappear {
-            // On se détache sans fermer : le shell continue côté serveur.
-            connection.disconnect()
+            // Une connexion possédée se détache : le shell continue côté serveur.
+            if ownsConnection { connection.disconnect() }
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .background else { return }
@@ -72,21 +95,26 @@ struct TerminalScreen: View {
     // MARK: - Canevas
 
     private var terminalCanvas: some View {
-        GeometryReader { geometry in
-            let size = metrics
+        let size = metrics
+        return GeometryReader { geometry in
             // La marge horizontale doit sortir du calcul : la compter donnerait une
             // ou deux colonnes de trop, et la dernière serait rognée par SwiftUI
             // avec des points de suspension au lieu d'être repliée par le shell.
             let usableWidth = geometry.size.width - Self.horizontalInset * 2
-            let columns = max(20, Int(usableWidth / size.width))
-            let rows = max(6, Int(geometry.size.height / size.height))
+            let columns = max(20, Int(usableWidth / size.charWidth))
+            let rows = max(6, Int(geometry.size.height / size.lineHeight))
+            let cursorSpec = cursor()
 
             ScrollViewReader { proxy in
                 ScrollView([.vertical]) {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(connection.emulator.displayLines(includingScrollback: true)) { line in
-                            TerminalLineView(line: line, fontSize: fontSize,
-                                             lineHeight: size.height)
+                            TerminalLineView(line: line,
+                                             font: size.font,
+                                             boldFont: size.boldFont,
+                                             charWidth: size.charWidth,
+                                             lineHeight: size.lineHeight,
+                                             cursor: line.isCursorLine ? cursorSpec : nil)
                                 .id(line.id)
                         }
                         // Ancre de bas de page : viser la dernière ligne ne suffit
@@ -135,6 +163,15 @@ struct TerminalScreen: View {
         }
     }
 
+    /// Position du curseur dans la ligne courante, quand il doit être dessiné.
+    private func cursor() -> TerminalCursorSpec? {
+        let emulator = connection.emulator
+        guard emulator.isCursorVisible else { return nil }
+        return TerminalCursorSpec(column: emulator.cursorColumn,
+                                  style: prefs.cursorStyle,
+                                  blinks: prefs.cursorBlinks)
+    }
+
     // MARK: - Barre de touches
 
     private var keyBar: some View {
@@ -170,19 +207,19 @@ struct TerminalScreen: View {
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
                 Section("Taille du texte") {
-                    Picker("Taille", selection: $fontSize) {
-                        Text("Très petit").tag(8.0)
-                        Text("Petit").tag(10.0)
-                        Text("Moyen").tag(12.0)
-                        Text("Grand").tag(14.0)
+                    Picker("Taille", selection: prefsBinding(\.fontSize)) {
+                        ForEach(TerminalPrefs.fontSizes, id: \.self) { size in
+                            Text("\(Int(size)) pt").tag(size)
+                        }
                     }
                 }
                 Section("Survie après fermeture") {
-                    Picker("Durée", selection: $ttl) {
+                    Picker("Durée", selection: prefsBinding(\.ttl)) {
                         ForEach(TerminalTTL.allCases) { Text($0.label).tag($0) }
                     }
                 }
                 Divider()
+                Button("Réglages du terminal…", systemImage: "textformat.size") { showsPrefs = true }
                 Button("Effacer l'écran", systemImage: "eraser") {
                     connection.sendKey(.control("L"))
                 }
@@ -193,7 +230,6 @@ struct TerminalScreen: View {
             } label: {
                 Label("Options", systemImage: "ellipsis.circle")
             }
-            .onChange(of: ttl) { _, value in connection.setTTL(value) }
         }
         ToolbarItem(placement: .topBarTrailing) {
             if case .connected(let resumed) = connection.phase {
@@ -201,25 +237,60 @@ struct TerminalScreen: View {
             }
         }
     }
+
+    private func prefsBinding<Value>(_ keyPath: WritableKeyPath<TerminalPrefs, Value>) -> Binding<Value> {
+        let current = prefs
+        let store = TerminalPrefsStore.shared
+        return Binding(get: { current[keyPath: keyPath] },
+                       set: { value in store.update { $0[keyPath: keyPath] = value } })
+    }
+}
+
+// MARK: - Métriques de rendu
+
+/// Tout ce que le rendu d'une ligne a besoin de savoir, résolu une fois.
+private struct TerminalMetrics {
+    let font: UIFont
+    let boldFont: UIFont
+    let charWidth: Double
+    let lineHeight: Double
+}
+
+private struct TerminalCursorSpec {
+    let column: Int
+    let style: TerminalCursorStyle
+    let blinks: Bool
 }
 
 /// Une ligne de terminal, en fragments de style homogène.
 private struct TerminalLineView: View {
     let line: TerminalDisplayLine
-    let fontSize: Double
+    let font: UIFont
+    let boldFont: UIFont
+    let charWidth: Double
     let lineHeight: Double
+    let cursor: TerminalCursorSpec?
 
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(line.runs.enumerated()), id: \.offset) { _, run in
-                Text(run.text)
-                    .font(.system(size: fontSize, weight: run.style.bold ? .bold : .regular,
-                                  design: .monospaced))
-                    .italic(run.style.italic)
-                    .underline(run.style.underline)
-                    .foregroundStyle(foreground(run.style))
-                    .background(background(run.style))
-                    .opacity(run.style.faint ? 0.6 : 1)
+        ZStack(alignment: .leading) {
+            HStack(spacing: 0) {
+                ForEach(Array(line.runs.enumerated()), id: \.offset) { _, run in
+                    Text(run.text)
+                        .font(Font(run.style.bold ? boldFont : font))
+                        .italic(run.style.italic)
+                        .underline(run.style.underline)
+                        .foregroundStyle(foreground(run.style))
+                        .background(background(run.style))
+                        .opacity(run.style.faint ? 0.6 : 1)
+                }
+            }
+
+            if let cursor {
+                TerminalCursorView(style: cursor.style,
+                                   blinks: cursor.blinks,
+                                   charWidth: charWidth,
+                                   lineHeight: lineHeight)
+                    .offset(x: Double(cursor.column) * charWidth)
             }
         }
         .frame(height: lineHeight, alignment: .leading)

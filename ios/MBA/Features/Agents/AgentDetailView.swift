@@ -5,6 +5,7 @@ struct AgentDetailView: View {
     let agent: Agent
     let onRun: () -> Void
     let onToggle: () async -> Void
+    let onEdit: () -> Void
     let onDelete: () -> Void
     let onDecide: (AgentProposal, Bool) -> Void
 
@@ -90,6 +91,21 @@ struct AgentDetailView: View {
                                  ? "jamais"
                                  : "\(Format.fullDate(agent.lastRun)) (\(agent.lastStatus ?? "?"))")
 
+                if let prompt = agent.systemPrompt, !prompt.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Invite système")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(prompt)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
                 if !agent.allowedActions.isEmpty {
                     Divider()
                     VStack(alignment: .leading, spacing: 6) {
@@ -152,6 +168,12 @@ struct AgentDetailView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(agent.running)
+
+                Button(action: onEdit) {
+                    Label("Modifier l'agent", systemImage: "pencil")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
 
                 Button {
                     Task { await onToggle() }

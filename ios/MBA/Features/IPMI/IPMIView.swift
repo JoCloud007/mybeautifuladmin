@@ -14,6 +14,7 @@ struct IPMIView: View {
     @State private var state: Loadable<BMCList> = .idle
     @State private var search = ""
     @State private var runner = ActionRunner()
+    @State private var isAdding = false
 
     var body: some View {
         List {
@@ -55,8 +56,22 @@ struct IPMIView: View {
         .searchable(text: $search, prompt: "Contrôleur, adresse, modèle")
         .refreshable { await load() }
         .task { await load() }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Nouveau contrôleur", systemImage: "plus") { isAdding = true }
+            }
+        }
+        .sheet(isPresented: $isAdding) {
+            AddBMCView { await load() }
+        }
         .navigationDestination(for: BMC.self) { bmc in
             BMCDetailView(bmc: bmc, onChange: { await load() })
+        }
+        .navigationDestination(for: Int.self) { hostID in
+            // Le lien mène à la machine supervisée : c'est un hôte à part
+            // entière, avec sa propre fiche.
+            let name = state.value?.bmcs.first { $0.server?.id == hostID }?.server?.name
+            HostDetailView(hostID: hostID, fallbackName: name ?? "Machine")
         }
         .actionResult(runner)
     }
@@ -100,9 +115,11 @@ struct IPMIView: View {
         EmptyState(
             title: total == 0 ? "Aucun contrôleur" : "Aucun résultat",
             message: total == 0
-                ? "Un contrôleur hors-bande (iDRAC, iLO, ASMB, Supermicro) permet d'allumer, d'éteindre et de surveiller un serveur sans passer par son système.\n\nL'ajout demande des identifiants et un diagnostic de connexion : il se fait depuis la console web."
+                ? "Un contrôleur hors-bande (iDRAC, iLO, ASMB, Supermicro) permet d'allumer, d'éteindre et de surveiller un serveur sans passer par son système.\n\nL'ajout demande un identifiant et un diagnostic de connexion : chaque étape dit où la chaîne casse."
                 : "Aucun contrôleur ne correspond à « \(search) ».",
-            symbol: "cpu")
+            symbol: "cpu",
+            actionTitle: total == 0 ? "Ajouter un contrôleur" : nil,
+            action: total == 0 ? { isAdding = true } : nil)
     }
 
     // MARK: - Données
@@ -196,10 +213,14 @@ private struct BMCDetailView: View {
 
     @Environment(SessionStore.self) private var session
     @Environment(LiveStore.self) private var live
+    @Environment(\.dismiss) private var dismiss
 
     @State private var runner = ActionRunner()
     @State private var log: Loadable<[BMCLogEntry]> = .idle
     @State private var isShowingLog = false
+    @State private var test: Loadable<BMCTestResult> = .idle
+    @State private var isShowingTest = false
+    @State private var history: HostMetricsSeries?
 
     /// La fiche est poussée avec la valeur du moment ; le flux la rafraîchit
     /// ensuite sans qu'on ait à recharger l'écran.
@@ -211,6 +232,7 @@ private struct BMCDetailView: View {
                 overview
                 powerSection
                 toolsSection
+                chartsSection
                 identitySection
                 if !current.temps.isEmpty { temperaturesSection }
                 if !current.fans.isEmpty { fansSection }
@@ -222,8 +244,12 @@ private struct BMCDetailView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(bmc.name)
         .navigationBarTitleDisplayMode(.inline)
+        .task { await loadHistory() }
         .sheet(isPresented: $isShowingLog) {
             BMCLogSheet(name: bmc.name, state: log, reload: { await loadLog(force: true) })
+        }
+        .sheet(isPresented: $isShowingTest) {
+            BMCTestSheet(name: bmc.name, state: test, reload: { await runTest(openSheet: false) })
         }
         .actionResult(runner)
     }
@@ -260,11 +286,19 @@ private struct BMCDetailView: View {
                 }
 
                 if let server = current.server {
-                    Label("Système supervisé : \(server.name) (\(server.status))",
-                          systemImage: "server.rack")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    NavigationLink(value: server.id) {
+                        HStack(spacing: 8) {
+                            Label("Système supervisé : \(server.name) (\(server.status))",
+                                  systemImage: "server.rack")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -315,7 +349,7 @@ private struct BMCDetailView: View {
         SectionBox("Diagnostic", symbol: "stethoscope") {
             VStack(spacing: 10) {
                 Button {
-                    Task { await test() }
+                    Task { await runTest(openSheet: true) }
                 } label: {
                     Label("Tester la connexion", systemImage: "wifi")
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -343,6 +377,45 @@ private struct BMCDetailView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
+
+                Divider()
+
+                Button(role: .destructive) {
+                    confirmDelete()
+                } label: {
+                    Label("Retirer le contrôleur", systemImage: "trash")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+                .tint(Palette.danger)
+
+                Text("Retirer un contrôleur efface aussi ses relevés : c'est le geste à faire quand une machine est débranchée ou vendue.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    // MARK: Température et puissance
+
+    /// L'historique vient de la base, pas du flux : il situe une valeur dans le
+    /// temps, ce que le dernier échantillon ne sait pas faire.
+    @ViewBuilder
+    private var chartsSection: some View {
+        if let history {
+            let temperature = history.points("temp.cpu")
+            let power = history.points("power.total")
+            if temperature.count > 1 || power.count > 1 {
+                SectionBox("Température et puissance", symbol: "chart.xyaxis.line") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        MetricChart(title: "Température maximale", unit: "°C",
+                                    formatter: { Format.temperature($0) },
+                                    series: [("Température", temperature, Palette.danger)])
+                        MetricChart(title: "Consommation", formatter: { Format.watts($0) },
+                                    series: [("Puissance", power, Palette.warn)])
+                    }
+                }
             }
         }
     }
@@ -473,13 +546,48 @@ private struct BMCDetailView: View {
         }
     }
 
-    private func test() async {
+    /// Le test déroule la chaîne complète. Un échec n'est pas une erreur de
+    /// l'application : chaque étape dit ce qui a cassé, on l'affiche tel quel.
+    private func runTest(openSheet: Bool) async {
         guard let client = session.client else { return }
-        await runner.run("Test de connexion") { [id = bmc.id] in
-            let result: BMCTestResult = try await client.post("/ipmi/\(id)/test")
-            // Un test qui échoue n'est pas une erreur de l'application : le
-            // compte rendu du serveur dit où la chaîne casse, on le rend tel quel.
-            return (result.ok ? "✅ " : "⚠️ ") + result.report
+        test.begin()
+        if openSheet { isShowingTest = true }
+        do {
+            let result: BMCTestResult = try await client.post("/ipmi/\(bmc.id)/test")
+            test = .loaded(result)
+        } catch let error as APIError {
+            if error.kind == .unauthorized { session.handleUnauthorized() }
+            if !error.isCancellation { test = .failed(error) }
+        } catch {
+            test = .failed(APIError.transport(error))
+        }
+    }
+
+    private func loadHistory() async {
+        guard let client = session.client else { return }
+        // La courbe est un complément : son absence ne masque pas la fiche.
+        let series: HostMetricsSeries? = try? await client.get(
+            "/hosts/\(bmc.id)/metrics",
+            query: ["metrics": "temp.cpu,power.total", "range": "1h", "points": "200"])
+        history = series
+    }
+
+    private func confirmDelete() {
+        runner.confirm(
+            "Retirer « \(bmc.name) » ?",
+            message: "Le contrôleur sort du parc avec ses relevés. Le système qu'il gère reste supervisé s'il est enregistré séparément.\n\nRien n'est modifié sur le matériel : seul l'enregistrement dans MBA disparaît.",
+            confirmLabel: "Retirer"
+        ) { [client = session.client, id = bmc.id] in
+            guard let client else { return nil }
+            try await client.delete("/ipmi/\(id)")
+            return "Contrôleur retiré."
+        }
+        Task {
+            // La liste se recharge après le compte rendu : on laisse à la
+            // confirmation le temps de s'afficher.
+            try? await Task.sleep(for: .seconds(2))
+            await onChange()
+            dismiss()
         }
     }
 
@@ -516,6 +624,75 @@ private struct ReadingRow: View {
                 .foregroundStyle(tint)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Test de connexion
+
+/// Le test détaillé : la chaîne complète, étape par étape.
+///
+/// Un simple « joignable / muet » ne dit pas quoi corriger. DNS, port, TLS,
+/// authentification, Redfish : le verdict devient une liste d'étapes dont la
+/// première en échec porte la piste à suivre.
+private struct BMCTestSheet: View {
+    let name: String
+    let state: Loadable<BMCTestResult>
+    let reload: () async -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                switch state {
+                case .idle, .loading:
+                    ProgressView()
+                        .controlSize(.large)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                case .failed(let error):
+                    ErrorState(error: error) { Task { await reload() } }
+                case .loaded(let result):
+                    List {
+                        Section {
+                            Label(result.ok ? "Contrôleur joignable" : "Chaîne rompue",
+                                  systemImage: result.ok
+                                      ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(result.ok ? Palette.ok : Palette.warn)
+                            if let detail = result.detail, !detail.isEmpty {
+                                Text(detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+
+                        if !result.steps.isEmpty {
+                            Section {
+                                ForEach(result.steps) { step in
+                                    DiagnosticStepRow(step: step)
+                                }
+                            } header: {
+                                Text("Étapes")
+                            } footer: {
+                                Text("Chaque étape est testée dans l'ordre : la première en échec explique les suivantes.")
+                            }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                }
+            }
+            .navigationTitle("Test · \(name)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Relancer", systemImage: "arrow.clockwise") { Task { await reload() } }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Fermer") { dismiss() }
+                }
+            }
+        }
     }
 }
 
