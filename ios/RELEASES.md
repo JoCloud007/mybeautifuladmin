@@ -43,6 +43,10 @@ TestFlight, dont l'archive poussée était 0.1(3).
 | 2026-10-18 | 0.1 | 9 | `testflight-0.1-9` | Xcode Cloud (commit `1f8161e`) — features + correctifs Prompt Agent (icône, navigation) | Poussé (Ready to Test) — **à tester** |
 | 2026-10-18 | 0.1 | 10 | — | Xcode Cloud (commit `73febdb`) — doc + politique de numéros, aucun changement fonctionnel vs 9 | Poussé (GROUPS vide — config non sauvegardée au lancement) |
 
+## Relances
+
+- 2026-12-25 — push `3c0afdf` (alignement fonctionnel iOS ↔ web + durcissement console VNC) : premier lancement Xcode Cloud resté en attente, accord Apple à signer ; build relancée par le push de ce fichier après signature de l'accord.
+
 ## Pour chaque push
 
 1. Incrémenter `CURRENT_PROJECT_VERSION` dans `project.pbxproj` (jamais
